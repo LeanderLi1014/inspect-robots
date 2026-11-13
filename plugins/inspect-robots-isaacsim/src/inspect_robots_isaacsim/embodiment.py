@@ -36,6 +36,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -135,6 +136,52 @@ _EEF_IK_LAMBDA = 0.05
 _LOCAL_GRID_USD = (
     Path(__file__).resolve().parents[2] / "assets" / "grid" / "default_environment.usd"
 )
+
+# --------------------------------------------------------------------------- #
+# Camera rig for the vision-LLM grasp runs.
+#
+# ``base_rgb`` is the original table-view camera, kept unchanged so earlier runs
+# stay comparable. ``base_depth`` is the SAME sensor's depth output: one
+# CameraCfg carrying two data types, wired to two observation terms, so no
+# second physical camera is spawned. ``near_rgb`` is a fixed close-range view
+# for fine alignment at grasp height.
+#
+# These poses are calibration constants, not simulator state. The extrinsics
+# used for back-projection are read back from the sensor itself (``pos_w`` /
+# ``quat_w_ros``), so no hand-rolled convention conversion can flip an axis.
+# --------------------------------------------------------------------------- #
+_CAMERA_RIG: dict[str, dict[str, Any]] = {
+    "base_rgb": {
+        "pos": (1.0, 0.0, 0.4),
+        "rot": (-0.61237, -0.61237, 0.35355, 0.35355),
+        "clipping_range": (0.1, 2.0),
+        "focal_length": 24.0,
+        "horizontal_aperture": 20.955,
+    },
+    "near_rgb": {
+        # Stage A probe (logs/probe_v2.log): with the shared orientation the
+        # optical axis meets the table at x = pos_x - 1.732 * (pos_z - 0.02), so
+        # this pose aims at the cube cluster (x ~ 0.51). Swept 0.81/0.86/0.92/0.99
+        # over four seeds: 0.81 clips the outer cubes, 0.99 adds no magnification
+        # over the wide view; 0.86 keeps all three cubes framed with margin and
+        # ~1.6x the wide view's pixel span.
+        "pos": (0.86, 0.0, 0.225),
+        "rot": (-0.61237, -0.61237, 0.35355, 0.35355),
+        "clipping_range": (0.05, 1.0),
+        "focal_length": 24.0,
+        "horizontal_aperture": 20.955,
+    },
+}
+# Names without an entry fall back to the original table view, so tasks and
+# scripts declaring their own stream names keep working unchanged.
+_DEFAULT_RIG = _CAMERA_RIG["base_rgb"]
+# Depth streams: stream name -> (the RGB sensor it shares, near, far). The range
+# is the display normalisation window (near = bright 255, far = dark 0); the raw
+# metres are kept separately for RGB-D perception.
+_DEPTH_STREAMS: dict[str, tuple[str, float, float]] = {
+    "base_depth": ("base_rgb", 0.1, 2.0),
+}
+_DEPTH_DATA_TYPE = "distance_to_image_plane"
 
 # Isaac Sim allows exactly ONE SimulationApp per process. Track it module-side so a
 # second embodiment instance reuses the live app instead of launching a duplicate
@@ -328,6 +375,7 @@ class IsaacSimEmbodiment:
         video_fps: int = 15,
         record_camera: bool = False,
         camera_video_out: str = "logs/cam_run.mp4",
+        camera_record_name: str | None = None,
     ) -> None:
         if num_arm_joints < 1:
             raise ValueError("num_arm_joints must be >= 1")
@@ -368,6 +416,13 @@ class IsaacSimEmbodiment:
         self._cam_frame_index = 0  # counts every env step
         self._cam_capture_count = 0  # counts only captured frames
         self._cam_capture_interval = 1  # set in _ensure_env once control_hz is known
+        # Which declared stream the camera video records; None = the first one.
+        self._camera_record_name = camera_record_name
+        # RGB-D perception: raw metric depth per stream, kept before the display
+        # normalisation, plus the lazily-built perception object. The cameras are
+        # fixed, so its calibration is read once and reused.
+        self._last_depth: dict[str, np.ndarray] = {}
+        self._rgbd: Any | None = None
 
         camera_specs = tuple(CameraSpec(c[0], c[1], c[2], *(c[3:] or (3,))) for c in cameras)
         # Rendering is off by default in headless Isaac Sim, so tasks that own a
@@ -579,13 +634,13 @@ class IsaacSimEmbodiment:
         controller.ik_params = params
 
     def _inject_camera(self, env_cfg: Any) -> None:
-        """Inject a table-view camera when the task declares none.
+        """Inject every declared camera stream when the task declares none.
 
         Joint-position tasks like ``Isaac-Stack-Cube-Franka-v0`` ship without a
-        camera sensor, which would leave a vision policy blind. When the adapter
-        declares camera streams but the task has no image observations, add one
-        fixed table-view camera named after the first declared stream and wire it
-        into the policy observation group so ``_to_observation`` can read it.
+        camera sensor, which would leave a vision policy blind. Each declared
+        stream becomes one observation term in the policy group. A depth stream
+        shares its RGB sensor (one ``CameraCfg``, two data types) instead of
+        spawning a second physical camera at the same pose.
         """
         if getattr(env_cfg, "image_obs_list", None):
             return  # task already renders cameras
@@ -599,42 +654,65 @@ class IsaacSimEmbodiment:
         from isaaclab.managers import SceneEntityCfg
         from isaaclab.sensors import CameraCfg
 
-        cam = cams[0]
-        setattr(
-            env_cfg.scene,
-            cam.name,
-            CameraCfg(
-                prim_path="{ENV_REGEX_NS}/" + cam.name,
-                update_period=0.0,
-                height=cam.height,
-                width=cam.width,
-                data_types=["rgb"],
-                spawn=sim_utils.PinholeCameraCfg(
-                    focal_length=24.0,
-                    focus_distance=400.0,
-                    horizontal_aperture=20.955,
-                    clipping_range=(0.1, 2.0),
+        # First pass: which physical sensors are needed, and which data types
+        # each must render. A depth stream pulls its source sensor in even when
+        # that sensor's own RGB stream was not declared.
+        sensors: dict[str, list[str]] = {}
+        resolutions: dict[str, tuple[int, int]] = {}
+        for cam in cams:
+            resolutions[cam.name] = (cam.height, cam.width)
+            depth = _DEPTH_STREAMS.get(cam.name)
+            source, data_type = (depth[0], _DEPTH_DATA_TYPE) if depth else (cam.name, "rgb")
+            resolutions.setdefault(source, (cam.height, cam.width))
+            types = sensors.setdefault(source, [])
+            if data_type not in types:
+                types.append(data_type)
+
+        for name, types in sensors.items():
+            rig = _CAMERA_RIG.get(name, _DEFAULT_RIG)
+            height, width = resolutions[name]
+            setattr(
+                env_cfg.scene,
+                name,
+                CameraCfg(
+                    prim_path="{ENV_REGEX_NS}/" + name,
+                    update_period=0.0,
+                    height=height,
+                    width=width,
+                    # rgb first so the render order stays deterministic.
+                    data_types=sorted(types, key=lambda t: t != "rgb"),
+                    spawn=sim_utils.PinholeCameraCfg(
+                        focal_length=rig["focal_length"],
+                        focus_distance=400.0,
+                        horizontal_aperture=rig["horizontal_aperture"],
+                        clipping_range=rig["clipping_range"],
+                    ),
+                    offset=CameraCfg.OffsetCfg(
+                        pos=rig["pos"],
+                        rot=rig["rot"],
+                        convention="ros",
+                    ),
                 ),
-                offset=CameraCfg.OffsetCfg(
-                    pos=(1.0, 0.0, 0.4),
-                    rot=(-0.61237, -0.61237, 0.35355, 0.35355),
-                    convention="ros",
-                ),
-            ),
-        )
+            )
+
+        # Second pass: one observation term per declared stream, named after the
+        # stream so _to_observation reads it without an image_keys remap.
         group = getattr(env_cfg.observations, self.obs_group)
-        setattr(
-            group,
-            cam.name,
-            ObsTerm(
-                func=image_fn,
-                params={
-                    "sensor_cfg": SceneEntityCfg(cam.name),
-                    "data_type": "rgb",
-                    "normalize": False,
-                },
-            ),
-        )
+        for cam in cams:
+            depth = _DEPTH_STREAMS.get(cam.name)
+            source, data_type = (depth[0], _DEPTH_DATA_TYPE) if depth else (cam.name, "rgb")
+            setattr(
+                group,
+                cam.name,
+                ObsTerm(
+                    func=image_fn,
+                    params={
+                        "sensor_cfg": SceneEntityCfg(source),
+                        "data_type": data_type,
+                        "normalize": False,
+                    },
+                ),
+            )
         # Re-render after reset so the first frame reflects the reset pose.
         env_cfg.num_rerenders_on_reset = 3
 
@@ -694,12 +772,14 @@ class IsaacSimEmbodiment:
             logger.warning("viewport capture failed: %s", exc)
 
     def _capture_camera_frame(self, obs: Any) -> None:
-        """Save the task's first camera frame every ``_cam_capture_interval`` steps.
+        """Save one camera frame every ``_cam_capture_interval`` steps.
 
-        Reads the rendered camera image straight from the gym observation dict
-        (the same array ``_to_observation`` maps), so no viewport or GUI is
-        involved. Frames land in ``_cam_frames_dir`` as ``frame_%06d.png`` and
-        are encoded to ``camera_video_out`` by ``_finalize_camera_video``.
+        ``camera_record_name`` picks which declared stream to record; ``None``
+        keeps the original behaviour of recording the first one. Reads the
+        rendered camera image straight from the gym observation dict (the same
+        array ``_to_observation`` maps), so no viewport or GUI is involved.
+        Frames land in ``_cam_frames_dir`` as ``frame_%06d.png`` and are encoded
+        to ``camera_video_out`` by ``_finalize_camera_video``.
         """
         if self._cam_frames_dir is None:
             return
@@ -711,12 +791,23 @@ class IsaacSimEmbodiment:
         if not isinstance(group, Mapping):
             return
         for cam in self.info.observation_space.cameras:
+            if self._camera_record_name is not None and cam.name != self._camera_record_name:
+                continue
             key = self.image_keys.get(cam.name, cam.name)
             if key not in group:
                 continue
-            frame = _to_image(group[key])
+            depth = _DEPTH_STREAMS.get(cam.name)
+            frame = (
+                _to_depth_image(group[key], depth[1], depth[2])
+                if depth is not None
+                else _to_image(group[key])
+            )
             if frame.ndim != 3 or frame.shape[-1] not in (1, 3, 4):
                 continue
+            # PIL wants (H, W) for grayscale, not (H, W, 1): fromarray raises on
+            # the trailing singleton, which would silently record no frames.
+            if frame.shape[-1] == 1:
+                frame = frame[:, :, 0]
             try:
                 from PIL import Image
 
@@ -934,7 +1025,15 @@ class IsaacSimEmbodiment:
         for cam in self.info.observation_space.cameras:
             key = self.image_keys.get(cam.name, cam.name)
             if isinstance(group, Mapping) and key in group:
-                images[cam.name] = _to_image(group[key])
+                depth = _DEPTH_STREAMS.get(cam.name)
+                if depth is not None:
+                    # Keep the raw metres for RGB-D perception, then normalise for
+                    # display: _to_image clips floats to [0, 1], which would turn
+                    # metric depth into an all-white frame.
+                    self._last_depth[cam.name] = _metric_depth(group[key])
+                    images[cam.name] = _to_depth_image(group[key], depth[1], depth[2])
+                else:
+                    images[cam.name] = _to_image(group[key])
 
         if self.info.observation_space.state is not None:
             for field in self.info.observation_space.state.fields:
@@ -950,7 +1049,97 @@ class IsaacSimEmbodiment:
                 elif isinstance(group, Mapping) and key in group:
                     state[field.key] = _to_float_array(group[key])
 
-        return Observation(images=images, state=state, instruction=instruction)
+        # The metric cube readout rides the same motion_report channel the grasp
+        # governor uses; core's observation_lines renders it for the policy.
+        extra: dict[str, Any] = {}
+        lines = self._rgbd_lines(images)
+        if lines:
+            extra["motion_report"] = {"lines": lines}
+        return Observation(images=images, state=state, instruction=instruction, extra=extra)
+
+    def _camera_calibration(self, sensor_name: str, width: int, height: int) -> Any | None:
+        """Read a camera's own pose and build its calibration, or ``None``.
+
+        ``pos_w`` / ``quat_w_ros`` are the sensor's extrinsics - the same hand-eye
+        calibration a real RGB-D camera publishes. Reading them from the sensor
+        avoids hand-converting the ROS/USD offset conventions, which is exactly
+        the kind of sign error that would silently skew every reported metre.
+        """
+        env = getattr(self, "_env", None)
+        if env is None:
+            return None
+        try:
+            from inspect_robots_isaacsim.rgbd_perception import CameraCalibration
+
+            camera = env.unwrapped.scene[sensor_name]
+            data = camera.data
+            rig = _CAMERA_RIG.get(sensor_name, _DEFAULT_RIG)
+            # These are warp ProxyArrays backed by GPU memory: .torch is the
+            # zero-copy tensor view and _np moves it to the host. Indexing the
+            # proxy directly would hand numpy a CUDA tensor and raise.
+            calibration = CameraCalibration.from_pose(
+                _np(data.pos_w.torch[0]).astype(np.float64),
+                _np(data.quat_w_ros.torch[0]).astype(np.float64),
+                focal_length=rig["focal_length"],
+                horizontal_aperture=rig["horizontal_aperture"],
+                width=width,
+                height=height,
+            )
+            # The renderer's own K reads the live USD prim, so adopt it over the
+            # analytic pinhole values: a task-side aperture override then cannot
+            # silently skew every reported metre.
+            matrix = _np(data.intrinsic_matrices.torch[0]).astype(np.float64)
+            if matrix.shape == (3, 3) and matrix[0, 0] > 0.0 and matrix[1, 1] > 0.0:
+                calibration = replace(
+                    calibration,
+                    fx=float(matrix[0, 0]),
+                    fy=float(matrix[1, 1]),
+                    cx=float(matrix[0, 2]),
+                    cy=float(matrix[1, 2]),
+                )
+            return calibration
+        except Exception as exc:  # a missing sensor must never kill a run
+            if not getattr(self, "_warned_calibration", False):
+                self._warned_calibration = True
+                logger.warning("camera calibration unavailable (%r); RGB-D readout off", exc)
+            return None
+
+    def _rgbd_lines(self, images: Mapping[str, np.ndarray]) -> list[str]:
+        """Metric cube readout from the first usable RGB-D pair, or no lines.
+
+        The cameras are fixed, so the calibration is read once and cached. When
+        the sensor is not up yet (or the pair is incomplete) this returns nothing
+        and retries on the next observation.
+        """
+        for name, (source, _near, _far) in _DEPTH_STREAMS.items():
+            depth = self._last_depth.get(name)
+            rgb = images.get(source)
+            if depth is None or rgb is None:
+                continue
+            if self._rgbd is None:
+                spec = next(
+                    (c for c in self.info.observation_space.cameras if c.name == source), None
+                )
+                if spec is None:
+                    return []
+                calibration = self._camera_calibration(source, spec.width, spec.height)
+                if calibration is None:
+                    return []
+                from inspect_robots_isaacsim.rgbd_perception import RgbdPerception
+
+                self._rgbd = RgbdPerception(calibration)
+            return self._rgbd.lines(rgb, depth)
+        return []
+
+    @property
+    def last_cube_estimate(self) -> Any | None:
+        """The latest RGB-D cube fix (``CubeEstimate``), or ``None``.
+
+        Refreshed whenever an observation renders the depth readout. The grasp
+        governor reads its measured height instead of guessing the cube width
+        from the spawn pose.
+        """
+        return self._rgbd.last_estimate if self._rgbd is not None else None
 
     def _joint_state(self, group: Any, key: str) -> np.ndarray:
         """Concatenate the arm joint positions with a normalized gripper fraction.
@@ -1197,6 +1386,46 @@ def _to_image(value: Any) -> np.ndarray:
     if np.issubdtype(arr.dtype, np.floating):
         arr = np.clip(arr, 0.0, 1.0) * 255.0
     return arr.astype(np.uint8)
+
+
+def _metric_depth(value: Any) -> np.ndarray:
+    """Raw metric depth as a float64 ``(H, W)`` array, with no normalisation.
+
+    Mirrors ``_to_image``'s axis handling (drop ``num_envs``, CHW -> HWC) but
+    keeps metres, so RGB-D perception can back-project real distances.
+    """
+    arr = _np(value)
+    if arr.size == 0:
+        return arr.astype(np.float64)
+    if arr.ndim >= 1 and arr.shape[0] == 1:  # drop num_envs axis
+        arr = arr[0]
+    if arr.ndim == 3 and arr.shape[0] in (1, 3, 4) and arr.shape[-1] not in (1, 3, 4):
+        arr = np.transpose(arr, (1, 2, 0))  # CHW -> HWC
+    arr = np.asarray(arr, dtype=np.float64)
+    if arr.ndim == 3 and arr.shape[-1] == 1:
+        arr = arr[..., 0]
+    return arr
+
+
+def _to_depth_image(value: Any, near: float, far: float) -> np.ndarray:
+    """Metric depth -> uint8 ``(H, W, 1)`` grayscale: near bright, far dark.
+
+    Isaac returns inf/nan for rays that hit nothing; those map to ``far``. The
+    display window is ``[near, far]``, so the policy can read relative depth off
+    the image while the raw metres stay available for perception.
+    """
+    arr = _metric_depth(value)
+    if arr.size == 0:
+        return arr.astype(np.uint8)
+    span = max(float(far) - float(near), 1e-9)
+    # Sanitise before the cast: casting inf/nan straight to uint8 is undefined
+    # and would sprinkle bright "very near" pixels over empty sky.
+    metres = np.clip(np.where(np.isfinite(arr), arr, float(far)), float(near), float(far))
+    scaled = np.empty(metres.shape, dtype=np.uint8)
+    scaled[...] = np.rint((float(far) - metres) / span * 255.0)
+    if scaled.ndim == 2:
+        return scaled[:, :, np.newaxis]
+    return scaled
 
 
 def _encode_frames(frames_dir: Path, out: str, fps: int) -> tuple[bool, int]:

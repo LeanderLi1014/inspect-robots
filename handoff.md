@@ -609,3 +609,177 @@ cd /media/li/1/inspect_robots/inspect-robots && source .env
   GitHub 上不会把提交归属到 `LeanderLi1014` 账号；如需归属，用户可自行改
   `git config user.email` 为 GitHub noreply 邮箱后重做提交（未擅自改配置）。
 - 下一步：若要开 PR，访问 https://github.com/LeanderLi1014/inspect-robots/pull/new/grasp_red 。
+
+## 本窗口（20261113 抓取状态机）：把抓取约束从提示词搬进 Python（LLM + FSM）
+
+用户的三个诉求全部落地：①「夹住后不许随意松开」→ 硬闩锁；②「环境自带 success 与只抬升的目标不一致」
+→ 独立打分器；③「别让 LLM 独自负责所有动作约束」→ `pre_check` 状态机否决整条 move。
+
+### 新增 `plugins/inspect-robots-isaacsim/scripts/grasp_fsm.py`（511 行）
+
+- `GraspState`：x/y/z/yaw/fingers + `holding`/`slipping`/`grip_dz`/`grip_dxy`/`blocked_opens`。
+- `GraspGovernor.sync(obs)`：只吃本体感受（`state["eef"]`、`state["gripper"]`）+ 特权 cube 位姿；
+  首次拿到 cube 读值时用「静止时中心高 = 半宽」自标定方块宽度（≈40.6 mm）。
+- **层1 `pre_check(waypoints) -> str|None`**（挂在 `LLMAgentPolicy(pre_check=...)`，见 `tools.py:752-759`）：
+  在整条 `move_to` 播放前否决，**0 env 步代价**，理由字符串以
+  `ToolResult(error="pre-check rejected this motion: ...")` 回给 LLM。六条规则：
+  yaw 越界 ±0.79（给出等价值）／held 时 yaw 冻结／yaw 只许在 hover(z≥0.10) 且全程开爪时改／
+  未 held 时只许在 z≤0.030 闭合／held 且路径 max z>0.045 时拒绝 OPEN（GRIPPER LATCH）／
+  SLIPPING 时拒绝抬升／held 时单次抬升 >0.045 m 拒绝（**正是用户举例的 0.05→0.107**，
+  消息直接给出允许的最大 z）。
+- **层2 `enforce(action)`**（在 `step()` 里，物理边界）：held 且 z>0.035 时把 gripper 维改写回 0.0，
+  计数 `blocked_opens` 并把拒绝理由注入观测；z≤0.035 视为有意放下，放行并解除闩锁。
+- `status_lines()` → 写进 `Observation.extra["motion_report"]["lines"]`（`policy_adapter.observation_lines()`
+  会渲染它，是 embodiment 向 LLM 说话的**唯一有效通道**；`extra["approvals"]` agent 插件不渲染）。
+  只给触觉式结论、不给坐标：`grasp sensor: HELD (finger gap 43.9 mm for a 40.6 mm cube - 3.3 mm wider
+  than the cube, so the pads are on edges/corners)` / `SLIPPING` / `NOTHING HELD`。
+- `telemetry` → 并入 `StepResult.info`（仅日志与打分，不进提示词）：cube_x/y/z/yaw、grasp_held、
+  grasp_slipping、finger_gap_mm、blocked_opens。
+- `GovernedEmbodiment(IsaacSimEmbodiment)`：`read_target_cube()` 读 `env.unwrapped.scene["cube_2"]`
+  的 `root_pos_w`/`root_quat_w`（异常时降级为「只看手指」并只打印一次）；`reset()` 额外打印
+  `[governor] seed=... cube_2 spawn x/y/z/yaw`，用于跨 run 验证种子确实生效。
+- `red_cube_lifted(min_z=0.10, hold_steps=10)`：peak 与 final 的 cube_z 都 ≥min_z（final 容 1 cm，
+  因为最后一段抬升是斜坡）+ 尾部 10 步 `grasp_held` 全 True。
+
+### `run_visual_llm.py` 改动
+
+- `emb = GovernedEmbodiment(..., target_cube="cube_2")` 先构造，再
+  `LLMAgentPolicy(..., pre_check=emb.governor.pre_check)`，`with emb:` 进入。
+- scorer 改为 `[red_cube_lifted(...), success_at_end(), episode_length()]`；`max_steps=600`（用户手改，保留）。
+- eval_notes 全量重写（4690 字符 ≤8192）：新增 `NAME ONLY THE DIMS YOU CHANGE`、`GRASP SENSOR`、
+  `GOVERNOR (enforced in code, not advice)`；5 phase 改为按 grasp sensor 判读。
+- `grasp_prior_learnings.md` +48 行：新增「GAP vs CUBE WIDTH 才是有效判据」（asymmetry 是弱信号，
+  [+0.0216,-0.0223] 看似对称 0.7 mm，实际 gap 43.9 mm = 棱角夹持）与 20261113 run 的 5 条教训。
+
+### 三个结论（写给下一个窗口）
+
+1. **`success_at_end` 结构性恒为 0**：Isaac Lab `stack_env_cfg.py` 的
+   `success = DoneTerm(func=mdp.cubes_stacked)` 要 cube_2 叠 cube_1 **且** cube_3 叠 cube_2，
+   只抬升红块永远拿不到 → 必须用 `red_cube_lifted`。另：`cube_2` 才是红块（`cube_1` 蓝、`cube_3` 绿）。
+2. **「Seed not set」是构造期警告，良性**：`ManagerBasedEnv.__init__` 在 `cfg.seed is None` 时打印，
+   而 `reset(seed=...)` 内部会 `self.seed(seed)`；`eval()` 传的是
+   `derive_seed(seed, scene.init_seed, epoch)`，所以确定性成立。`reset()` 现在打印 spawn 位姿，可跨 run 直接比对。
+3. **步数成本 = 被命名维度的最大 ratio**（`tools.py:725-736`，`_RELATIVE_HEADROOM=1e-6` 可忽略，
+   `max_speed_frac=0.8` 对已声明 `max_step` 的维度 scale=1.0）。夹爪读回跟随**手指**（夹住后 ≈0.55），
+   所以每步重命名 `gripper:0.0` 白烧 `0.55/0.0125≈44` 步——日志里 44/44/56/80/112 全部吻合
+   （80=1.0/0.0125 全行程闭合，112=(0.3735-0.15)/0.002 到 hover）。
+
+### 澄清：日志证明夹爪不是「被命令松开」的
+
+step 351 CLOSE（读回 `[0.0216,-0.0223]`，z=0.012）→ step 395 试提 z=0.05 仍 held（`[0.0214,-0.0222]`）
+→ step 439 满提 z=0.107，读回 `z=0.1021` 且手指 `[0.0001,-0.0001]`＝**闭合空夹**（张开应读 ±0.04）
+→ 方块已在抬升中滑脱，命令侧全程 `gripper=0.0`；step 446 才第一次命令 0.7 开爪。
+即「夹住后又松开」是物理滑脱在前、开爪在后。闩锁仍按要求实现了（杜绝此类无谓开爪与瞎重试）。
+
+### 质量门
+
+- **离线烟测（不启 Isaac，用假 Observation + 假 cube 探针）**：用 `.venv/bin/python` 直接跑
+  `GraspGovernor`，14+ 个场景全部符合预期，包括用户举例的 `z 0.047 -> 0.107`：
+  `staged raise: with the cube held one move may raise at most 4.5 cm, and z 0.047 -> 0.107 is 6.0 cm.
+  Raise to z <= 0.092, read the grasp sensor, then continue`；硬闩锁把 `grip 0.7 -> 0.0`；
+  桌面释放（z≤0.035）放行并解除；无 cube 探针时仅凭手指仍能上闩。
+- 烟测暴露并已修的两处真问题 + 一处可读性改进：
+  1. 闭合规则原本只看路径**终点**高度，“一边下降一边闭合”会溜过去 → 改为路径级
+     （`z_path[grip_path <= 0.5].max() > CLOSE_MAX_Z` 即拒），消息要求“开爪下降、到位后单独闭合”。
+  2. `red_cube_lifted` 原本只查尾部 10 步连续，“中途脱落又夹住”会误判 1.0 → 改为
+     “从首次达到高度的那一步到末尾全部 held” **且** 尾部 10 步全 held（后者保证斜坡顶就结束的
+     真成功不被误杀）。已用 6 个合成 record 验证（ramp+hold=1.0、顶就停=1.0、抬后掉=0.0、
+     中途脱手重夹=0.0、没抬高=0.0、无遥测=None）。
+  3. `status_lines()` 新增“jaws shut on nothing”分支（gap ≤12mm），区分「空夹」与「开爪」。
+- `ruff check .` 全仓 ✓（顺手修了旧草稿 `run_visual_llm_fixed.py:169` 的一个行尾空格，否则整仓 lint 不过）、
+  `ruff format --check` ✓、eval_notes 4747 ≤8192 ✓、learnings 6029 ≤32768 ✓、`pytest` 2641 passed / 6 skipped ✓
+  （mypy 只管 `src/inspect_robots` + `tests`，插件 scripts 不在范围内）。
+- **尚未实跑**（需 GPU + 用户同意）：
+  `cd inspect-robots && source .env && /media/li/1/isaac6_env/bin/python plugins/inspect-robots-isaacsim/scripts/run_visual_llm.py --headless`
+
+### 遗留
+
+- `run_visual_llm_fixed.py` 与 `grasp_prior_learnings_revised.md` 是已入库的旧草稿（`f3744f3`），
+  内容已并入正牌文件，现在是重复项；`_fixed.py` 还指向 `_revised.md`。未擅自删除，建议用户确认后清理。
+
+## 本窗口（20261113 RGB-D + 近景相机）：给 LLM 补深度通道与度量位姿，Stage C 抓取成功
+
+### 结论先行（计划三阶段全过）
+
+- **Stage C 实跑成功**：`run_visual_llm.py --headless`（seed=0）→ `STATUS success`、
+  **`red_cube_lifted=1.0`**（基线 0.0）、**`episode_length=435`**（基线 589/600，省 26% 步数）、
+  `success_at_end=0.0`（结构性恒 0，只抬升不叠块，预期）。transcripts/20261113_082806_1d0ddf14。
+- **Stage B 标定校验 4/4 PASS**：RGB-D 推导位姿 vs 真值，x/y 误差 ~1.2 mm、yaw ≤0.008 rad
+  （门槛 1 cm / 0.1 rad）。真值仅离线校验，绝不进 policy 观测。logs/probe_stageB.log。
+- **Stage A 渲染探针**：near 机位定稿 `(0.86, 0.0, 0.225)`（4 seed 全框住三块、~1.6x 远景像素跨度）。
+- 质量门：pytest **70 passed**、ruff check/format ✓、插件目录 `mypy src` Success。
+
+### 核心设计（保持 VLA 范式，core 零改动）
+
+- 三路相机：`base_rgb` 512² 远景（原 pose 不变）、`base_depth` 512²×1（**同一物理传感器**的深度输出，
+  一个 CameraCfg 挂 rgb+distance_to_image_plane 两个 ObsTerm）、`near_rgb` 512² 固定近景。
+- 深度读数走 core 已有的 `extra["motion_report"]` 渲染通路（policy_adapter.observation_lines），
+  **不改 src/inspect_robots 任何文件**。`_annotate` 改为合并上游 lines 而非覆盖（否则吞掉深度行）。
+- 度量位姿全部来自传感器图像 + 自标定外参（从传感器 `pos_w`/`quat_w_ros`/`intrinsic_matrices` 读回），
+  **不是仿真真值**。每观测一行 `depth: red cube x=.. y=.. z=.. yaw=.. (RGB-D derived)`。
+
+### 顶面估计器（本窗口关键创新，rgbd_perception.py）
+
+- 旧 silhouette 路径（质心 + 中位深度）有 ~1 cm 偏置：中位深度落在**近表面**而非方块竖直轴。
+- 改为：深度图法线（np.gradient + cross，朝相机翻转）→ 选 up-facing(n_z>0.7) 最大连通域 →
+  高度门控（top_z=95 百分位，保留 z>top_z-0.008，去除 glossy 桌面红色反光）→ 顶面 3D 质心 = 竖直轴
+  （x/y ~1.2 mm）；顶面水平 footprint 的 (x,y) 最小面积矩形 = 无透视 skew 的 yaw；
+  底高 = 侧面(n_z<0.3) z 的 2 百分位；z=(top+bottom)/2；`height_m=top-bottom`。
+- 顶面被手遮挡时回退 silhouette，lines 追加 `[silhouette fallback: ~1 cm bias]` 标记。
+- 纯 numpy + 标准库，无新依赖；单次 ~10 ms（padded crop 只算几千像素）。
+
+### governor 宽度修复（t12，Stage C 阻断缺陷）
+
+- 旧 `sync()` 用 `2000*z(root)=40.6 mm` 自标定宽度，但物理 root 比方块几何中心低 ~2 mm，
+  实测边长 **44.6 mm** → 满 face 夹持（gap≈44.6）被 `excess>1.5` 误报为 edges/corners → LLM 开爪循环。
+- 修法：`CubeEstimate.height_m`（顶面到底 rim 跨度）→ `RgbdPerception.last_estimate` →
+  `embodiment.last_cube_estimate` property → `GovernedEmbodiment._sync_measured_width()`
+  （reset/step 的 governor.sync 后调用）→ `GraspGovernor.set_cube_width_mm()`（15-100 mm 合理性门）。
+  只有 top_face fix 带跨度（height_m>0），silhouette 回退保留旧宽度。2*z 降级为粗略回退。
+- 实跑验证：闭合时读「42.7 mm gap on the **44.8 mm** cube - face-to-face contact」，3 次 face-to-face、
+  0 次 edges/corners 误报。
+
+### 关键事实 / 坑（写给下一个窗口）
+
+1. **IsaacLab 3.0 四元数一律 (x,y,z,w)**：grasp_fsm.read_target_cube 原按 wxyz 解包是既有 bug
+   （governor yaw 偏 ~π），已修。`_w` 后缀 = world frame，与分量顺序无关。
+2. **reset 渲染早于物理落定**：reset 观测的图像/深度读数反映**未落定**的方块（seed0 reset 读 x=0.551，
+   落定后真值 0.5167）。探针用 `--settle N`（hold Action step N 次）后渲染才与真值吻合。
+   实跑里 LLM 按 eval_notes 在 hover 复核自我纠正（hindsight 明确写「trust the hover metric reading」）。
+3. **方块颜色 → 索引**：cube_1=蓝、cube_2=红、cube_3=绿（stack_joint_pos_env_cfg.py）。target_cube="cube_2"。
+   上一轮「红块=cube_1」是 reset 未落定造成的误判，已用 settle 后像素 + 资产贴图均值 RGB 推翻。
+4. **mod-90 yaw 距离必须 wrap_yaw**：`fmod(x+π/4,π/2)-π/4` 保号，会把几乎相同的 yaw 报成 ~π/2。
+5. **相机几何**：共享 rot (-0.61237,-0.61237,0.35355,0.35355)；right=+y、down=(+0.5,0,-0.866)、
+   forward=(-0.866,0,-0.5)；光轴交桌面于 x = pos_x - 1.732*(pos_z-0.02)，故 near 机位必须瞄准方块簇
+   (x≈0.51)，沿远景光轴滑动无效。fx=fy≈586.4、cx=cy=256（512²）。
+6. **mypy 必须在插件目录跑** `mypy src`（repo 根跑会报 import-not-found 噪音）；pytest/ruff 用
+   `env -u PYTHONPATH -u ROS_DISTRO -u AMENT_PREFIX_PATH -u CMAKE_PREFIX_PATH uv run --no-sync`（避 ROS 污染）。
+
+### 已知局限（非阻断，后续可选）
+
+- **抬升中 width 会过读**：方块在空中倾斜时 `_top_face_fix` 的侧面底高百分位可能把跨度读到 ~74.8 mm
+  （合理性门 15-100 mm 接受了它）。LLM 正确改用 finger gap 作夹持信号，未影响成功。若要修：抬升阶段
+  冻结宽度为桌面期的实测值，或收紧合理性门上界。
+- 每轮 3 张图 token 成本上升；若超预算可把 base_depth 降到 256²（本期未做）。
+- `run_visual_llm_fixed.py` 本期未动（旧草稿）。
+
+### 本窗口改动的文件
+
+| 文件 | 改动 |
+|---|---|
+| `src/inspect_robots_isaacsim/embodiment.py` | `_CAMERA_RIG` 多相机 + near pose；`_DEPTH_STREAMS`；`_inject_camera` 多传感器多 ObsTerm；`_to_depth_image`/`_metric_depth`；`_to_observation` 留存原始深度 + `_rgbd_lines`；`_camera_calibration` 读回传感器内外参；`camera_record_name`；`last_cube_estimate` property |
+| `src/inspect_robots_isaacsim/rgbd_perception.py`（新增） | 红块分割、顶面估计器、反投影、CameraCalibration、CubeEstimate(source/height_m)、last_estimate、lines |
+| `scripts/grasp_fsm.py` | read_target_cube 四元数 xyzw；`_annotate` 合并 motion_report；`set_cube_width_mm`；`_sync_measured_width`；2*z 降级回退 |
+| `scripts/run_visual_llm.py` | 三路相机声明；eval_notes 重写 CAMERAS/DEPTH READOUT/YAW（6147≤8192）；camera_record_name="near_rgb" |
+| `scripts/probe_rgbd.py`（新增） | Stage A/B 离线探针：--settle/--sweep/--dump-npz，真值对比门禁 |
+| `tests/test_rgbd_perception.py`（新增） | 70 测试：深度归一化/分割/反投影/光线投射立方体顶面/反光/遮挡回退/last_estimate/width 接线/_annotate 合并 |
+
+### 复跑命令
+
+```bash
+cd /media/li/1/inspect_robots/inspect-robots && source .env
+/media/li/1/isaac6_env/bin/python plugins/inspect-robots-isaacsim/scripts/run_visual_llm.py --headless
+# 离线标定校验（不跑 LLM）：
+/media/li/1/isaac6_env/bin/python plugins/inspect-robots-isaacsim/scripts/probe_rgbd.py --settle 12 --seeds 0 1 2 3
+```
+

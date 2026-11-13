@@ -16,6 +16,11 @@
    （DeepSeek-V4.1-Flash，`input_modalities` 含 `image`），LLM 现在能看到图像并基于视觉决策。
    实测：DeepSeek-flash 正确描述「gray table + blue/green/red 三个方块 + 机械臂」，然后调用
    `move_joints` 移动机械臂。
+6. **RGB-D 深度通道 + 近景相机 + 度量位姿**（最新窗口，抓取成功）：三路相机
+   （`base_rgb` 远景 / `base_depth` 同一传感器的深度 / `near_rgb` 固定近景）+ 纯 numpy 顶面估计器
+   （`rgbd_perception.py`），每观测给 LLM 一行 RGB-D 推导的度量 x/y/z/yaw（走 core 已有 motion_report
+   通路，**core 零改动**，不用仿真真值）。governor 宽度改用 RGB-D 实测跨度（修 40.6 mm 误报）。
+   **实跑：`red_cube_lifted=1.0`、`episode_length=435`（基线 589/600 且 lifted=0.0）**。详见 handoff.md。
 
 ## 关键事实：DeepSeek 视觉能力在 flash 上，不在 v4-pro 上
 
@@ -26,7 +31,8 @@
 
 - 插件默认 `task_id="Isaac-Lift-Cube-Franka-v0"` 在 IsaacLab 3.0 未注册，需更新默认值或文档。
 - 插件默认 `success_info_key="success"` 与 Isaac Lab 3.0 的 `"Episode_Termination/success"` 不符，需显式传。
-- 相机视角/分辨率目前是固定 table 视角（pos=(1.0,0.0,0.4)），若要腕部相机或不同视角需扩展 `_inject_camera`。
+- RGB-D 抬升阶段宽度会过读（~74.8 mm，空中倾斜所致）；LLM 已改用 finger gap 作夹持信号，未影响成功。
+  后续可抬升期冻结宽度为桌面期实测值。
 
 ## 场景可视化排查（`scripts/view_assets.py`）
 

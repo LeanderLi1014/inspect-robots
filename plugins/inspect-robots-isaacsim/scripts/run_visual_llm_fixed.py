@@ -166,7 +166,7 @@ def main() -> None:
             "asymmetry is only a CANDIDATE full-face grasp, not proof of a "
             "secure grasp. The 2026-11-13 run had 0.7 mm asymmetry, passed a "
             "3 cm test lift, then slipped at about 8 cm. Asymmetry >1 mm is "
-            "marginal: do not lift; reopen and realign. Symmetric +/-0.026.." 
+            "marginal: do not lift; reopen and realign. Symmetric +/-0.026.."
             "0.031 suggests diagonal contact: reopen and correct yaw by the "
             "0.79 rad rule in PRIOR LEARNINGS. One finger near zero while the "
             "other is >0.02 suggests side contact. Both near zero means empty "
