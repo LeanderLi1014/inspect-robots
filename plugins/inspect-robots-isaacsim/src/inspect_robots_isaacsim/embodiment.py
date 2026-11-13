@@ -13,8 +13,10 @@ check run without Isaac); only :meth:`reset` / :meth:`step` actually launch the
 simulator.
 
 Default profile: a 7-DoF **Franka Panda** under **joint-position** control with a
-binary gripper (action dim ``= num_arm_joints + 1``). Everything is configurable
-so any Isaac Lab manipulation task can be wrapped.
+binary gripper (action dim ``= num_arm_joints + 1``). ``action_mode="eef_abs"``
+switches to absolute end-effector control (``[x, y, z, gripper]``, dim 4) backed
+by Isaac Lab's differential-IK tasks such as ``Isaac-Stack-Cube-Franka-IK-Abs-v0``.
+Everything is configurable so any Isaac Lab manipulation task can be wrapped.
 
 Version note: Isaac Lab's gym wrapper returns a dict observation grouped by
 ``"policy"`` and batched over ``num_envs``. The obs/action *group keys* and the
@@ -25,8 +27,16 @@ without editing this file.
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import os
+import select
+import shutil
+import subprocess
+import sys
+import tempfile
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -53,6 +63,78 @@ if TYPE_CHECKING:
 # fast as the GPU allows, and the rollout adds no wall-clock pacing of its own,
 # so evaluation runs at full sim speed rather than being throttled to real time.
 _DEFAULT_CAPABILITIES = frozenset({"seedable", "resettable", "privileged_success", "renderable"})
+
+# Franka Panda 7-DoF joint limits (rad), in joint order. These become the action
+# box's finite low/high bounds so the agent policy's absolute-target
+# interpolation has a correct per-dimension range. The trailing gripper command
+# (the 8th action dim) is the open fraction over [0, 1]: below 0.5 closes, at or
+# above 0.5 opens. Isaac's own binary action term keys off the sign instead, so
+# step() converts the fraction to -1 (close) / +1 (open).
+_FRANKA_JOINT_LIMITS: tuple[tuple[float, float], ...] = (
+    (-2.897, 2.897),  # panda_joint1
+    (-1.763, 1.763),  # panda_joint2
+    (-2.897, 2.897),  # panda_joint3
+    (-3.072, -0.070),  # panda_joint4
+    (-2.897, 2.897),  # panda_joint5
+    (-0.018, 3.753),  # panda_joint6
+    (-2.897, 2.897),  # panda_joint7
+)
+# Franka Panda finger joints span [0, 0.04] m; the open width normalizes the
+# gripper reading to a [0, 1] fraction aligned with the gripper command.
+_FRANKA_GRIPPER_OPEN = 0.04
+# Open fraction at or below which the binary gripper closes.
+_GRIPPER_CLOSE_THRESHOLD = 0.5
+
+# eef_abs mode: workspace bounds for the commanded end-effector point [x, y, z]
+# in metres (robot-base frame), the grasp yaw about world +z in radians, plus
+# the binary gripper open fraction. The yaw dim lets the policy rotate the jaws
+# to match the cube's in-image orientation; a frozen world-axis jaw direction
+# grasps a yawed cube across its diagonal and slips on lift.
+_EEF_WORKSPACE_LIMITS: tuple[tuple[float, float], ...] = (
+    (0.15, 0.75),  # x: reach in front of the arm
+    (-0.45, 0.45),  # y: lateral sweep over the table
+    (0.0, 0.6),  # z: table top to well above the workspace
+    (-np.pi / 2, np.pi / 2),  # yaw: jaw rotation about world +z (rad)
+)
+# Per-control-step change caps (m / rad / fraction) for the eef dims. These decide how
+# many env steps one move_to interpolation plays, and must be SMALL enough that
+# the differential-IK controller actually converges during the move. Measured on
+# the 2026-11-12 run: the arm converges ~4 cm/s. x/y keep 0.003 m/step (~6 cm/s)
+# for cheap horizontal travel, but z is capped at 0.002 m/step (~4 cm/s @20 Hz):
+# commanding a lift faster than the IK converges leaves a transient pose error
+# that pries a held cube out of the pads (the 2026-11-12 lift-drop). A 4 cm/step
+# cap (the first attempt) made moves play in 1-5 steps and the readback lag the
+# setpoint by several cm, which sent the LLM into a "re-command -> re-lag" loop.
+# A full gripper open/close sweep needs ~80 steps.
+_EEF_MAX_STEP = (0.003, 0.003, 0.002, 0.05, 0.0125)
+# Stack Franka tasks observe ``eef_pos`` at an ``ee_frame`` offset from the
+# ``panda_hand`` body the IK action term commands (stack_env_cfg: hand + a
+# [0, 0, 0.1034] offset in the hand frame). eef_abs mode holds the hand at a
+# top-down grasp orientation and compensates this offset so move_to targets
+# share the frame the observations report.
+_EE_FRAME_HAND_OFFSET = np.array([0.0, 0.0, 0.1034], dtype=np.float64)
+# eef_abs grasp orientation: a true vertical top-down pose (hand +z pointing
+# straight down at the table), as (x, y, z, w). Freezing the *reset* orientation
+# instead left the wrist tilted, so low reaches sat near a singularity / joint
+# limit: the DLS-IK stalled 2-3 cm short of the target and could not lift back
+# up. A canonical top-down pose keeps low grasps well-conditioned. 180 deg about
+# world x maps hand +z -> world -z and puts the jaw axis along world y at
+# yaw=0; the policy's yaw dim then rotates the jaws about world +z.
+_EEF_TOP_DOWN_QUAT_XYZW = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+# DLS damping for the eef_abs IK. The task default (0.01) is so small that near
+# a singularity the weak-direction gain explodes and slams joints into their
+# limits, leaving a persistent pose error. A larger lambda regularizes that
+# without measurably slowing well-conditioned moves.
+_EEF_IK_LAMBDA = 0.05
+
+# The stock ground plane USD lives on NVIDIA's remote asset server
+# (ISAAC_NUCLEUS_DIR -> AWS S3). When that host is unreachable, omni.client.stat
+# blocks for many minutes inside scene creation (the 2026-11-12 startup hang).
+# A local copy of the grid ships with the plugin so env startup stays offline;
+# check_file_path() short-circuits on local files and never touches the network.
+_LOCAL_GRID_USD = (
+    Path(__file__).resolve().parents[2] / "assets" / "grid" / "default_environment.usd"
+)
 
 # Isaac Sim allows exactly ONE SimulationApp per process. Track it module-side so a
 # second embodiment instance reuses the live app instead of launching a duplicate
@@ -137,10 +219,38 @@ def _default_state_fields(num_arm_joints: int) -> tuple[StateField, ...]:
         return CANONICAL_STATE_UNITS.get(key, "")
 
     return (
-        StateField("joint_pos", (num_arm_joints,), unit("joint_pos")),
+        # The action is num_arm_joints arm joints + 1 gripper command, so the
+        # canonical joint_pos reference carries the gripper as its final dim.
+        # This is the single (action_dim,) state field the agent policy's
+        # absolute-target move tool needs to locate its reference.
+        StateField("joint_pos", (num_arm_joints + 1,), unit("joint_pos")),
         StateField("joint_vel", (num_arm_joints,), unit("joint_vel")),
         StateField("eef_pos", (3,), unit("eef_pos")),
         StateField("eef_quat", (4,), unit("eef_quat")),
+        StateField("gripper", (1,), unit("gripper")),
+    )
+
+
+def _eef_state_fields() -> tuple[StateField, ...]:
+    """Proprioception for eef_abs mode: one combined reference field.
+
+    ``eef`` mirrors the action layout ``[x, y, z, yaw, gripper_fraction]`` and is
+    the single shape-matching field the agent policy's ``move_to`` tool locates.
+    The raw finger pair stays available as ``gripper`` for grasp verification.
+    There is deliberately no ``eef_quat``: orientation is controller-held (top
+    down + the commanded yaw), and a second shape-``(4,)`` field would make the
+    move_to reference ambiguous.
+
+    Only proprioception is exposed: a vision policy must estimate object poses
+    from the camera, so privileged world-frame cube centroids are deliberately
+    NOT part of the observation (feeding them would leak ground truth).
+    """
+
+    def unit(key: str) -> str:
+        return CANONICAL_STATE_UNITS.get(key, "")
+
+    return (
+        StateField("eef", (5,), unit("eef_pos")),
         StateField("gripper", (1,), unit("gripper")),
     )
 
@@ -153,9 +263,16 @@ class IsaacSimEmbodiment:
     task_id:
         The Isaac Lab / gymnasium task id, e.g. ``"Isaac-Lift-Cube-Franka-v0"``.
     num_arm_joints:
-        Number of actuated arm joints (Franka Panda = 7). The action is
-        ``num_arm_joints`` joint targets plus one binary gripper command, so the
-        action dimension is ``num_arm_joints + 1``.
+        Number of actuated arm joints (Franka Panda = 7). ``joint_pos`` mode
+        only: the action is ``num_arm_joints`` joint targets plus one binary
+        gripper command, so the action dimension is ``num_arm_joints + 1``.
+    action_mode:
+        ``"joint_pos"`` (default) commands absolute joint targets; ``"eef_abs"``
+        commands absolute Cartesian end-effector targets ``[x, y, z, gripper]``
+        for differential-IK tasks. The IK commands the ``panda_hand`` body with
+        orientation held at a vertical top-down grasp pose, and compensates the
+        task's ``ee_frame`` hand offset so move_to targets share the observation
+        frame.
     cameras:
         Camera streams the task renders, as ``(name, height, width[, channels])``
         tuples. Match the names your policy requires (Inspect Robots remaps if needed).
@@ -171,6 +288,19 @@ class IsaacSimEmbodiment:
     name / supported_setups / supported_target_kinds:
         Surfaced on ``EmbodimentInfo`` for logging and R7 scene-realizability
         checks. Empty ``supported_*`` means "unconstrained".
+    record_video / video_out / video_fps:
+        When ``record_video`` is True, the active Kit viewport is captured to a
+        PNG sequence during ``step()`` and encoded to ``video_out`` (an MP4) on
+        ``close()``. Capturing reads the viewport pixels directly (no window
+        chrome), so the video is the rendered 3D scene at the viewport's native
+        resolution. Requires a visible viewport (``headless=False``); otherwise
+        a warning is logged and recording is skipped.
+    record_camera / camera_video_out:
+        When ``record_camera`` is True, the task's rendered camera frames (the
+        same images a vision policy reads) are saved to a PNG sequence during
+        ``step()`` and encoded to ``camera_video_out`` (an MP4) on ``close()``.
+        This records the pure camera view at full frame, independent of any GUI
+        window, so it works headless too and never captures window chrome.
     """
 
     def __init__(
@@ -178,6 +308,7 @@ class IsaacSimEmbodiment:
         task_id: str = "Isaac-Lift-Cube-Franka-v0",
         *,
         num_arm_joints: int = 7,
+        action_mode: str = "joint_pos",
         cameras: Sequence[tuple[str, int, int] | tuple[str, int, int, int]] = (
             ("base_rgb", 224, 224, 3),
         ),
@@ -192,12 +323,20 @@ class IsaacSimEmbodiment:
         name: str = "isaacsim",
         supported_setups: Sequence[str] = (),
         supported_target_kinds: Sequence[str] = (),
+        record_video: bool = False,
+        video_out: str = "logs/isaac_run.mp4",
+        video_fps: int = 15,
+        record_camera: bool = False,
+        camera_video_out: str = "logs/cam_run.mp4",
     ) -> None:
         if num_arm_joints < 1:
             raise ValueError("num_arm_joints must be >= 1")
+        if action_mode not in ("joint_pos", "eef_abs"):
+            raise ValueError(f"action_mode must be 'joint_pos' or 'eef_abs', got {action_mode!r}")
 
         self.task_id = task_id
         self.num_arm_joints = num_arm_joints
+        self._action_mode = action_mode
         self.headless = headless
         self.device = device
         self.obs_group = obs_group
@@ -207,23 +346,93 @@ class IsaacSimEmbodiment:
         self.success_info_key = success_info_key
         self.terminated_implies_success = terminated_implies_success
 
+        # Video recording (方案A): capture the Kit viewport pixels directly
+        # inside the sim step loop, then encode to MP4 on close(). All capture
+        # calls run on the main thread (same as env.step) because Kit's render
+        # API is not thread-safe.
+        self._record_video = record_video
+        self._video_out = video_out
+        self._video_fps = max(1, int(video_fps))
+        self._viewport: Any | None = None
+        self._frames_dir: Path | None = None
+        self._frame_index = 0  # counts every env step
+        self._capture_count = 0  # counts only captured frames (for sequential filenames)
+        self._capture_interval = 1  # set in _ensure_env once control_hz is known
+
+        # Camera recording (相机直录): save the task's rendered camera frames
+        # directly to disk, so the video is the pure camera view at full frame —
+        # no GUI, no window chrome, and works headless.
+        self._record_camera = record_camera
+        self._camera_video_out = camera_video_out
+        self._cam_frames_dir: Path | None = None
+        self._cam_frame_index = 0  # counts every env step
+        self._cam_capture_count = 0  # counts only captured frames
+        self._cam_capture_interval = 1  # set in _ensure_env once control_hz is known
+
         camera_specs = tuple(CameraSpec(c[0], c[1], c[2], *(c[3:] or (3,))) for c in cameras)
-        action_dim = num_arm_joints + 1  # arm joint targets + 1 binary gripper
+        # Rendering is off by default in headless Isaac Sim, so tasks that own a
+        # camera sensor return black/empty frames unless the app is launched with
+        # camera rendering enabled. Ask for it whenever the task renders cameras.
+        self._enable_cameras = bool(camera_specs)
+        fields: tuple[StateField, ...]
+        dim_labels: tuple[str, ...]
+        if self._action_mode == "eef_abs":
+            # Absolute end-effector control: 3 Cartesian dims + grasp yaw +
+            # binary gripper. The declared max_step caps set how many env steps
+            # one move_to interpolation plays (about 4 steps per 15 cm of
+            # travel, ~50 for a full gripper sweep), keeping the budget comfortable.
+            action_dim = len(_EEF_WORKSPACE_LIMITS) + 1
+            action_low = np.asarray(
+                [lo for lo, _ in _EEF_WORKSPACE_LIMITS] + [0.0], dtype=np.float32
+            )
+            action_high = np.asarray(
+                [hi for _, hi in _EEF_WORKSPACE_LIMITS] + [1.0], dtype=np.float32
+            )
+            dim_labels = ("x", "y", "z", "yaw", "gripper")
+            semantics = ActionSemantics(
+                control_mode="eef_abs_pose",
+                rotation_repr="none",
+                gripper="binary",
+                frame="base",
+                dim_labels=dim_labels,
+                max_step=_EEF_MAX_STEP,
+            )
+            fields = _eef_state_fields()
+        else:
+            # Joint-position control: num_arm_joints arm joints + binary gripper.
+            action_dim = num_arm_joints + 1
+
+            # Finite action bounds: the agent policy interpolates absolute targets
+            # against this range, so it must be finite and cover the arm's motion.
+            if num_arm_joints == len(_FRANKA_JOINT_LIMITS):
+                arm_low = [lo for lo, _ in _FRANKA_JOINT_LIMITS]
+                arm_high = [hi for _, hi in _FRANKA_JOINT_LIMITS]
+            else:
+                arm_low = [-2.9] * num_arm_joints
+                arm_high = [2.9] * num_arm_joints
+            action_low = np.asarray([*arm_low, 0.0], dtype=np.float32)
+            action_high = np.asarray([*arm_high, 1.0], dtype=np.float32)
+            dim_labels = (*(f"j{i}" for i in range(num_arm_joints)), "gripper")
+            semantics = ActionSemantics(
+                control_mode="joint_pos",
+                rotation_repr="none",
+                gripper="binary",
+                frame="base",
+                dim_labels=dim_labels,
+            )
+            fields = _default_state_fields(num_arm_joints)
 
         self.info = EmbodimentInfo(
             name=name,
             action_space=Box(
                 shape=(action_dim,),
-                semantics=ActionSemantics(
-                    control_mode="joint_pos",
-                    rotation_repr="none",
-                    gripper="binary",
-                    frame="base",
-                ),
+                low=action_low,
+                high=action_high,
+                semantics=semantics,
             ),
             observation_space=ObservationSpace(
                 cameras=camera_specs,
-                state=StateSpec(fields=_default_state_fields(num_arm_joints)),
+                state=StateSpec(fields=fields),
             ),
             control_hz=control_hz,
             is_simulated=True,
@@ -236,6 +445,9 @@ class IsaacSimEmbodiment:
         self._app: Any | None = None
         self._env: Any | None = None
         self._torch: Any | None = None
+        # eef_abs mode: hand orientation (wxyz) frozen at reset so every IK
+        # command holds the same fixed orientation.
+        self._fixed_quat: np.ndarray | None = None
 
     # ------------------------------------------------------------------ #
     # Lazy Isaac bring-up (app launch and env creation are separable so the
@@ -264,7 +476,19 @@ class IsaacSimEmbodiment:
             from isaaclab.app import AppLauncher
         except ImportError as exc:  # pragma: no cover - exercised only without Isaac
             raise _missing_isaac(exc) from exc
-        self._app = AppLauncher(headless=self.headless, device=self.device).app
+        if self.headless:
+            self._app = AppLauncher(
+                headless=True, device=self.device, enable_cameras=self._enable_cameras
+            ).app
+        else:
+            # headless=False alone does not open a window: AppLauncher forces
+            # headless unless a Kit visualizer is explicitly requested.
+            self._app = AppLauncher(
+                headless=False,
+                device=self.device,
+                enable_cameras=self._enable_cameras,
+                visualizer="kit",
+            ).app
         _ACTIVE_APP = self._app
         return self._app
 
@@ -285,11 +509,300 @@ class IsaacSimEmbodiment:
         # raises "missing 1 required positional argument: 'cfg'"); parse_env_cfg
         # is Isaac Lab's own task-id -> config resolution.
         env_cfg = parse_env_cfg(self.task_id, device=self.device, num_envs=1)
+        self._localize_ground_plane(env_cfg)
+        # The stack task times out at 30 s = 600 control steps, which silently
+        # truncates the 800-step budget the agent prompt promises (observed
+        # 2026-11-12: episode ended at 600 mid-retry). 40 s = 800 steps @20 Hz.
+        env_cfg.episode_length_s = 40.0
         if self.headless:
             _disable_debug_vis(env_cfg)
         _request_named_obs_terms(env_cfg, self.obs_group)
+        self._inject_camera(env_cfg)
+        if self._action_mode == "eef_abs":
+            self._tune_eef_ik(env_cfg)
         self._env = gym.make(self.task_id, cfg=env_cfg, render_mode="rgb_array")
+
+        if self._record_video:
+            # Approx frames-per-second the env renders: each env.step renders
+            # one viewport frame, so control_hz steps/sec == control_hz rendered
+            # fps. Capture every Nth step to hit the requested video fps.
+            render_hz = self.info.control_hz if self.info.control_hz is not None else 30.0
+            self._capture_interval = max(1, round(render_hz / self._video_fps))
+            self._frames_dir = Path(tempfile.mkdtemp(prefix="isaac_viewport_frames_"))
+            self._frame_index = 0
+            self._capture_count = 0
+        if self._record_camera:
+            render_hz = self.info.control_hz if self.info.control_hz is not None else 30.0
+            self._cam_capture_interval = max(1, round(render_hz / self._video_fps))
+            self._cam_frames_dir = Path(tempfile.mkdtemp(prefix="isaac_camera_frames_"))
+            self._cam_frame_index = 0
+            self._cam_capture_count = 0
         return self._env
+
+    def _localize_ground_plane(self, env_cfg: Any) -> None:
+        """Point the ground plane at the bundled grid USD for offline startup.
+
+        Tasks default to ``{ISAAC_NUCLEUS_DIR}/Environments/Grid/...`` which
+        resolves to a remote server; a stalled link there hangs scene creation
+        in omni.client.stat. Swapping in the local copy keeps the identical
+        grid appearance without any network dependency. The stack task names
+        the entity ``plane``; other tasks use ``ground``.
+        """
+        scene = getattr(env_cfg, "scene", None)
+        if scene is None or not _LOCAL_GRID_USD.is_file():
+            return
+        for name in ("plane", "ground"):
+            entity = getattr(scene, name, None)
+            spawn = getattr(entity, "spawn", None)
+            if spawn is not None and hasattr(spawn, "usd_path"):
+                spawn.usd_path = str(_LOCAL_GRID_USD)
+
+    def _tune_eef_ik(self, env_cfg: Any) -> None:
+        """Regularize the differential-IK so low grasps track instead of stalling.
+
+        The gripper term is kept exactly as the task defines it (binary
+        open/close); the policy's open fraction maps to close/open in step(),
+        so a grasp always commands the full finger travel and the pads rest
+        wherever the contact geometry stops them. Probes on 2026-11-12 showed
+        the squeeze-force magnitude is not the drop cause - a light squeeze
+        and a full close behave identically once the contact geometry is
+        right - so there is no continuous aperture here. Tasks without a
+        differential-IK arm action keep their damping untouched.
+        """
+        actions = getattr(env_cfg, "actions", None)
+        arm = getattr(actions, "arm_action", None)
+        controller = getattr(arm, "controller", None)
+        if controller is None or not hasattr(controller, "ik_params"):
+            return
+        params = dict(controller.ik_params or {})
+        params["lambda_val"] = _EEF_IK_LAMBDA
+        controller.ik_params = params
+
+    def _inject_camera(self, env_cfg: Any) -> None:
+        """Inject a table-view camera when the task declares none.
+
+        Joint-position tasks like ``Isaac-Stack-Cube-Franka-v0`` ship without a
+        camera sensor, which would leave a vision policy blind. When the adapter
+        declares camera streams but the task has no image observations, add one
+        fixed table-view camera named after the first declared stream and wire it
+        into the policy observation group so ``_to_observation`` can read it.
+        """
+        if getattr(env_cfg, "image_obs_list", None):
+            return  # task already renders cameras
+        cams = self.info.observation_space.cameras
+        if not cams:
+            return
+
+        import isaaclab.sim as sim_utils
+        from isaaclab.envs.mdp.observations import image as image_fn
+        from isaaclab.managers import ObservationTermCfg as ObsTerm
+        from isaaclab.managers import SceneEntityCfg
+        from isaaclab.sensors import CameraCfg
+
+        cam = cams[0]
+        setattr(
+            env_cfg.scene,
+            cam.name,
+            CameraCfg(
+                prim_path="{ENV_REGEX_NS}/" + cam.name,
+                update_period=0.0,
+                height=cam.height,
+                width=cam.width,
+                data_types=["rgb"],
+                spawn=sim_utils.PinholeCameraCfg(
+                    focal_length=24.0,
+                    focus_distance=400.0,
+                    horizontal_aperture=20.955,
+                    clipping_range=(0.1, 2.0),
+                ),
+                offset=CameraCfg.OffsetCfg(
+                    pos=(1.0, 0.0, 0.4),
+                    rot=(-0.61237, -0.61237, 0.35355, 0.35355),
+                    convention="ros",
+                ),
+            ),
+        )
+        group = getattr(env_cfg.observations, self.obs_group)
+        setattr(
+            group,
+            cam.name,
+            ObsTerm(
+                func=image_fn,
+                params={
+                    "sensor_cfg": SceneEntityCfg(cam.name),
+                    "data_type": "rgb",
+                    "normalize": False,
+                },
+            ),
+        )
+        # Re-render after reset so the first frame reflects the reset pose.
+        env_cfg.num_rerenders_on_reset = 3
+
+    # ------------------------------------------------------------------ #
+    # Viewport video recording (方案A): capture the rendered 3D scene from
+    # the active Kit viewport, not the OS window, so the MP4 has no chrome.
+    # ------------------------------------------------------------------ #
+    def _ensure_viewport(self) -> None:
+        """Grab the active Kit viewport once recording starts.
+
+        The viewport may not exist the instant the env is created (the Kit UI
+        finishes initializing after the first few app updates), so this is
+        called lazily from ``_capture_frame`` rather than from ``_ensure_env``.
+        If no viewport is ever found, recording is skipped with a warning.
+        """
+        if self._viewport is not None:
+            return
+        try:
+            from omni.kit.viewport.utility import get_active_viewport
+
+            self._viewport = get_active_viewport()
+        except Exception as exc:  # pragma: no cover - Isaac-only path
+            logger.warning("could not access the viewport utility (%s); skipping recording", exc)
+            self._viewport = None
+        if self._viewport is None and not getattr(self, "_warned_no_viewport", False):
+            self._warned_no_viewport = True
+            logger.warning(
+                "no active viewport found; video recording is disabled. "
+                "Run with headless=False (and visualizer='kit') for a viewport."
+            )
+
+    def _capture_frame(self) -> None:
+        """Schedule one viewport capture every ``_capture_interval`` steps.
+
+        ``capture_viewport_to_file`` is async: it schedules the capture for the
+        next rendered frame and returns immediately. Because each ``env.step``
+        renders a frame, scheduled captures are flushed as the rollout
+        continues; ``_finalize_video`` pumps the app a few extra times at the
+        end so the last scheduled frames land on disk before ffmpeg runs.
+        """
+        if self._frames_dir is None:
+            return
+        should_capture = self._frame_index % self._capture_interval == 0
+        self._frame_index += 1
+        if not should_capture:
+            return
+        self._ensure_viewport()
+        if self._viewport is None:
+            return
+        try:
+            from omni.kit.viewport.utility import capture_viewport_to_file
+
+            frame_path = self._frames_dir / f"frame_{self._capture_count:06d}.png"
+            capture_viewport_to_file(self._viewport, str(frame_path))
+            self._capture_count += 1
+        except Exception as exc:  # pragma: no cover - Isaac-only path
+            logger.warning("viewport capture failed: %s", exc)
+
+    def _capture_camera_frame(self, obs: Any) -> None:
+        """Save the task's first camera frame every ``_cam_capture_interval`` steps.
+
+        Reads the rendered camera image straight from the gym observation dict
+        (the same array ``_to_observation`` maps), so no viewport or GUI is
+        involved. Frames land in ``_cam_frames_dir`` as ``frame_%06d.png`` and
+        are encoded to ``camera_video_out`` by ``_finalize_camera_video``.
+        """
+        if self._cam_frames_dir is None:
+            return
+        should_capture = self._cam_frame_index % self._cam_capture_interval == 0
+        self._cam_frame_index += 1
+        if not should_capture:
+            return
+        group = obs[self.obs_group] if isinstance(obs, Mapping) and self.obs_group in obs else obs
+        if not isinstance(group, Mapping):
+            return
+        for cam in self.info.observation_space.cameras:
+            key = self.image_keys.get(cam.name, cam.name)
+            if key not in group:
+                continue
+            frame = _to_image(group[key])
+            if frame.ndim != 3 or frame.shape[-1] not in (1, 3, 4):
+                continue
+            try:
+                from PIL import Image
+
+                Image.fromarray(frame).save(
+                    self._cam_frames_dir / f"frame_{self._cam_capture_count:06d}.png"
+                )
+            except Exception as exc:  # pragma: no cover - Isaac-only path
+                logger.warning("camera frame save failed: %s", exc)
+                return
+            self._cam_capture_count += 1
+            break
+
+    def _finalize_video(self) -> None:
+        """Flush pending captures and encode the PNG sequence to an MP4."""
+        frames_dir = self._frames_dir
+        if frames_dir is None:
+            return
+        # Flush the last couple of async viewport captures. Keep this small:
+        # app.update() drives the Kit render loop, which can stall on an
+        # unhealthy GUI, and a long pump here blocks video encoding entirely.
+        if self._app is not None:
+            try:
+                for _ in range(2):
+                    self._app.update()
+            except Exception:  # pragma: no cover - Isaac-only path
+                pass
+        frames = sorted(frames_dir.glob("frame_*.png"))
+        if not frames:
+            logger.warning("no viewport frames were captured; skipping video encoding")
+            shutil.rmtree(frames_dir, ignore_errors=True)
+            self._frames_dir = None
+            return
+        if shutil.which("ffmpeg") is None:
+            logger.warning(
+                "ffmpeg is not installed; keeping %d raw frames in %s",
+                len(frames),
+                frames_dir,
+            )
+            self._frames_dir = None
+            return
+        out = Path(self._video_out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        result = subprocess.run(
+            [
+                "ffmpeg",
+                "-loglevel",
+                "error",
+                "-y",
+                "-framerate",
+                str(self._video_fps),
+                "-i",
+                str(frames_dir / "frame_%06d.png"),
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-crf",
+                "23",
+                str(out),
+            ],
+            check=False,
+        )
+        if result.returncode != 0:
+            logger.warning("ffmpeg failed; raw frames kept in %s", frames_dir)
+        else:
+            shutil.rmtree(frames_dir, ignore_errors=True)
+            logger.info("viewport video written to %s", out)
+        self._frames_dir = None
+
+    def _finalize_camera_video(self) -> None:
+        """Encode the captured camera PNG sequence into an MP4."""
+        frames_dir = self._cam_frames_dir
+        if frames_dir is None:
+            return
+        ok, count = _encode_frames(frames_dir, self._camera_video_out, self._video_fps)
+        print(
+            f"[video] finalize camera: ok={ok} count={count} out={self._camera_video_out}",
+            flush=True,
+        )
+        if ok:
+            logger.info("camera video written to %s", self._camera_video_out)
+        elif count == 0:
+            logger.warning("no camera frames were captured; skipping video encoding")
+        else:
+            logger.warning("failed to encode %d camera frames to %s", count, self._camera_video_out)
+        self._cam_frames_dir = None
 
     # ------------------------------------------------------------------ #
     # Embodiment protocol
@@ -298,6 +811,7 @@ class IsaacSimEmbodiment:
         """Start Isaac Lab lazily, apply the seed, and preserve the scene instruction."""
         env = self._ensure_env()
         obs, _info = env.reset(seed=seed)
+        self._capture_fixed_orientation(obs)
         return self._to_observation(obs, scene.instruction)
 
     def step(self, action: Action) -> StepResult:
@@ -305,10 +819,31 @@ class IsaacSimEmbodiment:
         env = self._ensure_env()
         torch = self._torch
         assert torch is not None  # set alongside _env
-        tensor = torch.as_tensor(
-            np.asarray(action.data, dtype=np.float32), device=self.device
-        ).reshape(1, -1)
+        data = np.array(action.data, dtype=np.float32, copy=True)
+        if self._action_mode == "eef_abs":
+            # [x, y, z, yaw, grip] -> the 8-D Isaac vector: hand pose (with the
+            # ee_frame offset compensated under the frozen orientation) + the
+            # binary gripper command.
+            data = self._expand_eef_action(data)
+        # The action space carries the gripper as an open fraction in [0, 1]
+        # (the same scale as the state readback). The env's gripper action is
+        # binary in both modes: it closes on a negative command and opens on
+        # anything >= 0, so a fraction <= the close threshold closes and
+        # anything above opens. A grasp therefore always commands the full
+        # finger travel; the pads rest wherever the cube's contact geometry
+        # stops them (probes: the ~44 N full close is NOT the drop cause).
+        data[-1:] = np.where(data[-1:] <= _GRIPPER_CLOSE_THRESHOLD, -1.0, 1.0)
+        tensor = torch.as_tensor(data, device=self.device).reshape(1, -1)
         obs, reward, terminated, truncated, info = env.step(tensor)
+
+        # Viewport capture runs on the main thread right after the sim step so
+        # Kit's render API is touched from the same thread that steps physics.
+        if self._record_video:
+            self._capture_frame()
+        # Camera capture reads the task's rendered camera image straight out of
+        # the observation dict, so it works headless (no viewport to grab).
+        if self._record_camera:
+            self._capture_camera_frame(obs)
 
         success = self._read_success(info, terminated)
         term = bool(_scalar(terminated))
@@ -332,6 +867,19 @@ class IsaacSimEmbodiment:
         freed when a run ends.
         """
         global _ACTIVE_APP
+        # Finalize videos BEFORE closing the app. The camera video is encoded
+        # first because its frames are already on disk and need no GUI render
+        # flush, so it is reliable even when the Kit viewport's update() stalls.
+        print(
+            f"[video] close: record_camera={self._record_camera} "
+            f"cam_frames_dir={self._cam_frames_dir} "
+            f"record_video={self._record_video} frames_dir={self._frames_dir}",
+            flush=True,
+        )
+        if self._record_camera and self._cam_frames_dir is not None:
+            self._finalize_camera_video()
+        if self._record_video and self._frames_dir is not None:
+            self._finalize_video()
         if self._env is not None:
             self._env.close()
             self._env = None
@@ -341,12 +889,39 @@ class IsaacSimEmbodiment:
                 _ACTIVE_APP = None
             self._app = None
         self._torch = None
+        self._viewport = None
 
     def __enter__(self) -> IsaacSimEmbodiment:
         return self
 
     def __exit__(self, *exc_info: object) -> None:
         self.close()
+
+    def spin_until_enter(
+        self, prompt: str = "Press Enter to close the Isaac Sim window..."
+    ) -> None:
+        """Keep the Kit window responsive while waiting for the user to press Enter.
+
+        A plain ``input()`` call blocks the main thread, which freezes the Kit
+        event loop and grays out the Isaac Sim window ("Kit appears to be
+        hanging"). This method pumps ``app.update()`` on a short cadence while
+        polling stdin for a newline, so the viewport stays interactive until
+        the user dismisses it. No-op when the app was never launched.
+        """
+        if self._app is None:
+            with contextlib.suppress(EOFError):
+                input(prompt)
+            return
+        print(prompt, flush=True)
+        while True:
+            # Pump the Kit event loop so the window keeps rendering.
+            with contextlib.suppress(Exception):  # pragma: no cover - Isaac-only path
+                self._app.update()
+            # Poll stdin with a short timeout; a ready line means the user hit Enter.
+            ready, _, _ = select.select([sys.stdin], [], [], 0.05)
+            if ready:
+                sys.stdin.readline()
+                return
 
     # ------------------------------------------------------------------ #
     # Translation: Isaac Lab dict/tensors <-> Inspect Robots types
@@ -364,14 +939,111 @@ class IsaacSimEmbodiment:
         if self.info.observation_space.state is not None:
             for field in self.info.observation_space.state.fields:
                 key = self.state_keys.get(field.key, field.key)
-                if isinstance(group, Mapping) and key in group:
+                if field.key == "joint_pos" and field.shape == (self.num_arm_joints + 1,):
+                    # joint_pos carries the gripper as its final dim; assemble it
+                    # from the arm joints plus a normalized gripper reading.
+                    state[field.key] = self._joint_state(group, key)
+                elif field.key == "eef" and field.shape == (5,):
+                    # eef mirrors the eef_abs action layout: true Cartesian
+                    # x/y/z, the grasp yaw, plus the normalized gripper fraction.
+                    state[field.key] = self._eef_state(group)
+                elif isinstance(group, Mapping) and key in group:
                     state[field.key] = _to_float_array(group[key])
 
         return Observation(images=images, state=state, instruction=instruction)
 
+    def _joint_state(self, group: Any, key: str) -> np.ndarray:
+        """Concatenate the arm joint positions with a normalized gripper fraction.
+
+        Isaac exposes the arm + fingers together as one joint vector (7 arm + 2
+        fingers for Franka) and the gripper separately as ``[finger1, -finger2]``.
+        Return ``[arm_joints..., gripper_fraction]`` in the action's own layout so
+        the agent policy can read the current absolute target in one vector.
+        """
+        arm = _np(group[key])
+        if arm.ndim >= 1 and arm.shape[0] == 1:  # drop num_envs axis
+            arm = arm[0]
+        arm_part = np.asarray(arm, dtype=np.float64).reshape(-1)[: self.num_arm_joints]
+
+        grip_key = self.state_keys.get("gripper", "gripper")
+        if isinstance(group, Mapping) and grip_key in group:
+            grip_fraction = _gripper_fraction(group[grip_key])
+        else:
+            grip_fraction = np.zeros(1, dtype=np.float64)
+
+        return np.concatenate([arm_part, grip_fraction.reshape(-1)])
+
+    def _eef_state(self, group: Any) -> np.ndarray:
+        """Assemble the ``[x, y, z, yaw, gripper_fraction]`` readback for eef_abs.
+
+        ``eef_pos`` is a true Cartesian point (no offset applied), the yaw is
+        recovered from ``eef_quat`` in the same about-world-+z convention as the
+        command, and the gripper fraction is normalized exactly like the
+        command's final dim, so the agent policy's move_to tool reads the current
+        absolute target in one vector with the same units as the command.
+        """
+        eef_key = self.state_keys.get("eef_pos", "eef_pos")
+        pos = _np(group[eef_key])
+        if pos.ndim >= 1 and pos.shape[0] == 1:  # drop num_envs axis
+            pos = pos[0]
+        pos_part = np.asarray(pos, dtype=np.float64).reshape(-1)[:3]
+
+        quat_key = self.state_keys.get("eef_quat", "eef_quat")
+        if isinstance(group, Mapping) and quat_key in group:
+            quat = _np(group[quat_key])
+            if quat.ndim >= 1 and quat.shape[0] == 1:  # drop num_envs axis
+                quat = quat[0]
+            quat = np.asarray(quat, dtype=np.float64).reshape(-1)[:4]
+            yaw_part = np.array([_quat_yaw_xyzw(quat)], dtype=np.float64)
+        else:
+            yaw_part = np.zeros(1, dtype=np.float64)
+
+        grip_key = self.state_keys.get("gripper", "gripper")
+        if isinstance(group, Mapping) and grip_key in group:
+            grip_fraction = _gripper_fraction(group[grip_key])
+        else:
+            grip_fraction = np.zeros(1, dtype=np.float64)
+        return np.concatenate([pos_part, yaw_part, grip_fraction.reshape(-1)])
+
+    def _capture_fixed_orientation(self, raw: Any) -> None:
+        """Fix the eef_abs grasp orientation to a true vertical top-down pose.
+
+        Earlier this froze the post-reset orientation, but the reset pose is
+        tilted; holding it made low reaches near-singular so the IK stalled
+        short of the target and could not lift. A canonical top-down pose
+        (hand +z straight down) keeps low grasps well-conditioned. ``raw`` is
+        accepted for call compatibility but no longer read.
+        """
+        if self._action_mode != "eef_abs":
+            return
+        self._fixed_quat = _EEF_TOP_DOWN_QUAT_XYZW.copy()
+
+    def _expand_eef_action(self, data: np.ndarray) -> np.ndarray:
+        """Expand the 5-D ``[x, y, z, yaw, grip]`` command into Isaac's 8-D action.
+
+        Isaac's IK action term commands the ``panda_hand`` body, while the task
+        observations report the ``ee_frame`` point (hand + a fixed hand-frame
+        offset). Subtract that offset — rotated by the commanded orientation —
+        from the commanded point so the *observed* eef converges to the commanded
+        x/y/z. The orientation is the top-down grasp pose rotated about world +z
+        by the policy's ``yaw``, letting the jaws align to the cube's faces from
+        a vision estimate instead of freezing a world-axis jaw direction. The
+        trailing gripper fraction is mapped to Isaac's binary close/open in
+        step().
+        """
+        pos = np.asarray(data[:3], dtype=np.float64)
+        base = self._fixed_quat
+        if base is None:  # step before reset cannot happen; stay safe anyway
+            base = _EEF_TOP_DOWN_QUAT_XYZW
+        quat = _quat_mul_xyzw(_yaw_quat_xyzw(float(data[3])), base)
+        hand_pos = pos - _quat_rotate_xyzw(quat, _EE_FRAME_HAND_OFFSET)
+        grip = np.asarray(data[4:5], dtype=np.float64)
+        return np.concatenate([hand_pos, quat, grip]).astype(np.float32)
+
     def _read_success(self, info: Any, terminated: Any) -> bool:
-        if isinstance(info, Mapping) and self.success_info_key in info:
-            return bool(_scalar(info[self.success_info_key]))
+        value = _info_value(info, self.success_info_key)
+        if value is not None:
+            return bool(_scalar(value))
 
         if not hasattr(self, "_warned_missing_success"):
             self._warned_missing_success = True
@@ -406,6 +1078,98 @@ def _np(value: Any) -> np.ndarray:
     return np.asarray(value)
 
 
+def _gripper_fraction(value: Any) -> np.ndarray:
+    """Normalize an Isaac gripper reading to a single [0, 1] open fraction.
+
+    Isaac's Franka ``gripper_pos`` is two finger readings ``[finger1, -finger2]``
+    over [0, open_width] m; the open fraction is their mean magnitude scaled by
+    the open width. A single-value reading is treated as already normalized and
+    returned as-is (the fake/mock path).
+    """
+    arr = _np(value)
+    if arr.ndim >= 1 and arr.shape[0] == 1:  # drop num_envs axis
+        arr = arr[0]
+    flat = np.asarray(arr, dtype=np.float64).reshape(-1)
+    if flat.size == 1:
+        return flat
+    fraction = float(np.clip(np.mean(np.abs(flat)) / _FRANKA_GRIPPER_OPEN, 0.0, 1.0))
+    return np.asarray([fraction], dtype=np.float64)
+
+
+def _quat_rotate_xyzw(q: np.ndarray, v: np.ndarray) -> np.ndarray:
+    """Rotate a 3-vector by a unit quaternion in Isaac Lab's (x, y, z, w) order.
+
+    Isaac Lab's ``FrameTransformerData.target_quat_w`` documents the (x, y, z, w)
+    order despite the ``_w`` suffix (the ``w`` marks *world* frame, not the
+    scalar-first layout). Getting this wrong flips the hand-offset compensation
+    direction by ``2 * offset`` and drove the arm straight down to the table.
+    """
+    x, y, z, w = (float(component) for component in q)
+    return np.array(
+        [
+            (1 - 2 * (y * y + z * z)) * v[0]
+            + 2 * (x * y - w * z) * v[1]
+            + 2 * (x * z + w * y) * v[2],
+            2 * (x * y + w * z) * v[0]
+            + (1 - 2 * (x * x + z * z)) * v[1]
+            + 2 * (y * z - w * x) * v[2],
+            2 * (x * z - w * y) * v[0]
+            + 2 * (y * z + w * x) * v[1]
+            + (1 - 2 * (x * x + y * y)) * v[2],
+        ],
+        dtype=np.float64,
+    )
+
+
+def _quat_mul_xyzw(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Hamilton product a ⊗ b in (x, y, z, w) order (apply b first, then a)."""
+    ax, ay, az, aw = (float(c) for c in a)
+    bx, by, bz, bw = (float(c) for c in b)
+    return np.array(
+        [
+            aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+            aw * bw - ax * bx - ay * by - az * bz,
+        ],
+        dtype=np.float64,
+    )
+
+
+def _yaw_quat_xyzw(yaw: float) -> np.ndarray:
+    """Pure rotation about world +z by ``yaw`` radians, as (x, y, z, w)."""
+    half = float(yaw) / 2.0
+    return np.array([0.0, 0.0, np.sin(half), np.cos(half)], dtype=np.float64)
+
+
+def _quat_yaw_xyzw(q: np.ndarray) -> float:
+    """Yaw about world +z of a top-down grasp quat, from the hand y-axis.
+
+    For R = Rz(yaw) @ R_topdown the hand +y axis maps to world
+    (sin yaw, -cos yaw, 0); atan2(vx, -vy) recovers the commanded yaw in
+    [-pi, pi] so the readback shares the command's convention.
+    """
+    v = _quat_rotate_xyzw(q, np.array([0.0, 1.0, 0.0], dtype=np.float64))
+    return float(np.arctan2(v[0], -v[1]))
+
+
+def _info_value(info: Any, key: str) -> Any:
+    """Best-effort lookup of ``key`` in a gym ``info`` dict, top-level then ``info["log"]``.
+
+    Isaac Lab nests per-manager episode stats under ``info["log"]`` (for example
+    ``info["log"]["Episode_Termination/success"]``) while other wrappers surface
+    them top-level. Support both so the adapter maps success without per-task edits.
+    """
+    if not isinstance(info, Mapping):
+        return None
+    if key in info:
+        return info[key]
+    log = info.get("log")
+    if isinstance(log, Mapping) and key in log:
+        return log[key]
+    return None
+
+
 def _scalar(value: Any) -> float:
     arr = _np(value).reshape(-1)
     return float(arr[0]) if arr.size else 0.0
@@ -433,3 +1197,63 @@ def _to_image(value: Any) -> np.ndarray:
     if np.issubdtype(arr.dtype, np.floating):
         arr = np.clip(arr, 0.0, 1.0) * 255.0
     return arr.astype(np.uint8)
+
+
+def _encode_frames(frames_dir: Path, out: str, fps: int) -> tuple[bool, int]:
+    """Encode a ``frame_%06d.png`` sequence in ``frames_dir`` to an H.264 MP4.
+
+    Creates the parent directory of ``out`` as needed. On success the sequence
+    directory is removed and ``(True, count)`` returned; on failure (no frames,
+    no ffmpeg, or a non-zero ffmpeg exit) the directory is kept and
+    ``(False, count)`` returned so the caller can log the reason.
+    """
+    frames = sorted(frames_dir.glob("frame_*.png"))
+    if not frames:
+        shutil.rmtree(frames_dir, ignore_errors=True)
+        return False, 0
+    if shutil.which("ffmpeg") is None:
+        return False, len(frames)
+    out_path = Path(out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    # Isaac Sim rewrites LD_LIBRARY_PATH/LD_PRELOAD in-process and may adjust
+    # PATH, which can make the system ffmpeg load incompatible libs and fail to
+    # parse the `%06d` image-sequence pattern. Run the system ffmpeg by absolute
+    # path with a clean dynamic-linker environment, and use a glob pattern
+    # (which does not depend on image2's `%d` parsing).
+    env = os.environ.copy()
+    for var in ("LD_LIBRARY_PATH", "LD_PRELOAD"):
+        env.pop(var, None)
+    system_ffmpeg = "/usr/bin/ffmpeg"
+    ffmpeg = system_ffmpeg if Path(system_ffmpeg).exists() else shutil.which("ffmpeg")
+    if not ffmpeg:
+        return False, len(frames)
+    result = subprocess.run(
+        [
+            ffmpeg,
+            "-loglevel",
+            "error",
+            "-y",
+            "-framerate",
+            str(fps),
+            "-pattern_type",
+            "glob",
+            "-i",
+            str(frames_dir / "frame_*.png"),
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-crf",
+            "23",
+            str(out_path),
+        ],
+        check=False,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        logger.warning("ffmpeg failed: %s", result.stderr.strip()[:500])
+        return False, len(frames)
+    shutil.rmtree(frames_dir, ignore_errors=True)
+    return True, len(frames)

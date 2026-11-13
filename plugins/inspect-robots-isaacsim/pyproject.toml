@@ -65,7 +65,7 @@ strict = true
 # Isaac Sim / Isaac Lab / torch are not installed in lint/test environments and
 # ship no stubs; they are imported lazily inside methods. Don't fail strict on them.
 [[tool.mypy.overrides]]
-module = ["isaaclab.*", "isaaclab_tasks.*", "gymnasium.*", "torch.*"]
+module = ["isaaclab.*", "isaaclab_tasks.*", "gymnasium.*", "torch.*", "omni.*", "PIL", "PIL.*"]
 ignore_missing_imports = true
 
 # PyPI readme: identical to README.md except GitHub-only alert syntax

@@ -1,10 +1,10 @@
-"""The ``eval()`` entry point — orchestrates scenes x epochs into an EvalLog.
+"""``eval()`` 入口:把 Scene x Epoch 编排成一份 EvalLog。
 
-Mirrors Inspect AI's ``eval()``: it runs a task's scenes (repeated over epochs),
-scores each recorded trajectory, reduces epochs, aggregates metrics, and returns
-a list of immutable [`EvalLog`][inspect_robots.log.EvalLog] (one per task). The tracer
-slice accepts already-constructed objects; registry-string resolution
-(``policy="openvla/7b"``) is layered on with the registry milestone.
+对标 Inspect AI 的 ``eval()``:运行 task 的各个 Scene(按 Epoch 重复),
+为每条记录的轨迹打分,归约 Epoch,聚合指标,并返回不可变的
+[`EvalLog`][inspect_robots.log.EvalLog] 列表(每个 task 一份)。tracer
+层接受已构造好的对象;注册表字符串解析
+(``policy="openvla/7b"``) 随注册表里程碑叠加于此之上。
 """
 
 from __future__ import annotations
@@ -74,16 +74,15 @@ def _grading_hook(
     grader: Grader | str | None,
     before_scoring: Callable[[Record, Scene], None] | None,
 ) -> tuple[Callable[[Record, Scene], None] | None, Grader | None]:
-    """Resolve ``grader``/``before_scoring`` into the pre-scoring hook and its grader.
+    """把 ``grader``/``before_scoring`` 解析为打分前的 hook 及其 grader。
 
-    The two arguments write to the same seam, so passing both is always a
-    caller bug and raises ``ConfigError``. A string resolves through the
-    registry, and the result must satisfy the ``Grader`` protocol — a broken
-    entry point fails here, at configuration time, not deep inside scoring.
+    这两个参数写入同一个接缝,同时传入必然是调用方错误,抛出
+    ``ConfigError``。字符串经注册表解析,且结果必须满足 ``Grader``
+    协议:坏掉的 entry point 会在配置阶段于此失败,而非深入打分内部。
 
-    The resolved grader comes back alongside the hook so the caller can record
-    what graded the run; a bare ``before_scoring`` callable has no identity to
-    record and yields ``None``.
+    解析出的 grader 随 hook 一并返回,便于调用方记录本次运行由谁
+    打分;裸的 ``before_scoring`` 可调用对象没有可记录的身份,
+    返回 ``None``。
     """
     if grader is None:
         return before_scoring, None
@@ -102,12 +101,11 @@ def _grading_hook(
 
 
 def _preflight_grader(grader: Grader | None) -> None:
-    """Run the grader's optional ``preflight()`` hook before any rollout.
+    """在任何 rollout 之前运行 grader 的可选 ``preflight()`` hook。
 
-    Duck-typed like ``config()`` so graders without it still satisfy the
-    protocol. The hook raises ``ConfigError`` when every trial would be
-    rejected; it is idempotent, so the CLI, ``eval_set`` and ``eval`` may all
-    call it.
+    与 ``config()`` 一样采用鸭子类型,因此未实现它的 grader 仍满足
+    协议。当所有 trial 都会被拒绝时,该 hook 抛出 ``ConfigError``;
+    它是幂等的,因此 CLI、``eval_set`` 和 ``eval`` 都可以调用它。
     """
     hook = getattr(grader, "preflight", None)
     if callable(hook):
@@ -115,13 +113,12 @@ def _preflight_grader(grader: Grader | None) -> None:
 
 
 def _grader_identity(grader: Grader | None) -> tuple[str | None, dict[str, Any]]:
-    """Return the grader's registry name and effective config for the eval spec.
+    """返回 grader 的注册表名称和写入 eval spec 的生效配置。
 
-    ``config()`` is an optional duck-typed hook, like the embodiment's
-    ``bind_task``, deliberately not part of the ``Grader`` Protocol: adding it
-    there would make every existing out-of-tree grader fail the protocol's
-    ``isinstance`` check. A grader without one is still named in the log and
-    simply records no configuration.
+    ``config()`` 是可选的鸭子类型 hook,与 embodiment 的 ``bind_task``
+    一样,刻意不纳入 ``Grader`` 协议:纳入会让所有既有的树外 grader
+    无法通过协议的 ``isinstance`` 检查。没有它的 grader 仍会在日志中
+    记录名称,只是不记录任何配置。
     """
     if grader is None:
         return None, {}
@@ -141,7 +138,7 @@ def _write_action_log(
     run_stamp: str,
     action_space: Box,
 ) -> str | None:
-    """Atomically persist one trial's executed actions, degrading on write failure."""
+    """原子化地持久化一个 trial 实际执行的动作;写入失败时降级处理。"""
     trial_id = f"{_safe(record.scene_id)}-e{record.epoch}"
     relative_path = Path("actions") / run_stamp / f"{trial_id}.jsonl"
     path = Path(log_dir) / relative_path
@@ -190,9 +187,9 @@ def _write_action_log(
     return relative_path.as_posix()
 
 
-# A key naming a credential, matched on its last underscore-separated part(s):
-# "api_key", "hf_token" and "password" match; "max_tokens" and "api_key_env"
-# (which names an environment variable, not its value) do not.
+# 匹配凭据类 key 的正则,按其最后一个下划线分隔的部分判断:
+# "api_key"、"hf_token"、"password" 会命中;"max_tokens" 与 "api_key_env"
+# (命名的是环境变量本身而非其值) 不命中。
 _SECRET_KEY = re.compile(
     r"(?i)(^|_)(api_?key|secret|token|password|passwd|credentials?|authorization"
     r"|access_?key|private_?key)$"
@@ -201,11 +198,11 @@ _REDACTED = "<redacted>"
 
 
 def _describe(value: Any, depth: int = 0) -> Any:
-    """A JSON-safe description of ``value`` for records, with credential-like keys redacted.
+    """生成 ``value`` 的 JSON 安全描述以写入记录,凭据类的 key 会被遮蔽。
 
-    Objects become ``{"type": "module.Class", ...public attributes}`` so an
-    action manager or guard chain is recorded with its parameters. Arrays
-    larger than 64 values are summarized by shape. Recursion stops at depth 4.
+    对象变成 ``{"type": "module.Class", ...public attributes}``,因此
+    action manager 或 guard 链会连同其参数一并被记录。超过 64 个值的
+    数组按形状概述。递归在深度 4 处停止。
     """
     if value is None or isinstance(value, (bool, int, str)):
         return value
@@ -234,8 +231,8 @@ def _describe(value: Any, depth: int = 0) -> Any:
     if isinstance(attributes, dict):
         public = {key: item for key, item in attributes.items() if not key.startswith("_")}
         described.update(_describe(public, depth))
-    # An optional config() reports settings held privately (a guard's resolved
-    # limits), so records of runs with different settings stay distinguishable.
+    # 可选的 config() 上报其私有持有的设置(如 guard 解析出的限制),
+    # 因此不同设置的运行记录在日志中仍可区分。
     config = getattr(value, "config", None)
     if callable(config) and not isinstance(value, type):
         try:
@@ -244,14 +241,14 @@ def _describe(value: Any, depth: int = 0) -> Any:
             described["config_error"] = f"{type(exc).__name__}: {exc}"
         else:
             if isinstance(reported, Mapping):
-                # A fresh depth budget: the hook's own (small) settings must
-                # survive even when the object sits deep in a guard chain.
+                # 重新计算深度预算:hook 自身的(少量)设置即使在该对象
+                # 位于 guard 链深处时也必须被保留下来。
                 described["config"] = _describe(reported)
     return described
 
 
 def _write_atomic(path: Path, payload: str) -> None:
-    """Write ``payload`` to ``path`` through a fsynced temporary file."""
+    """经由一个 fsync 过的临时文件把 ``payload`` 写入 ``path``。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     with tmp.open("w", encoding="utf-8") as fh:
@@ -262,7 +259,7 @@ def _write_atomic(path: Path, payload: str) -> None:
 
 
 def _finite(value: Any) -> Any:
-    """``value`` with non-finite floats as strings (``"nan"``, ``"inf"``), at any depth."""
+    """把 ``value`` 任意深度处的非有限浮点数替换为字符串(``"nan"``、``"inf"``)。"""
     if isinstance(value, float):
         return value if math.isfinite(value) else str(value)
     if isinstance(value, Mapping):
@@ -273,11 +270,11 @@ def _finite(value: Any) -> Any:
 
 
 def _record_json(value: Any, indent: int | None = None) -> str:
-    """Strict JSON for record files; values json cannot encode are described, not raised.
+    """面向记录文件的严格 JSON;json 无法编码的值会被描述而非抛错。
 
-    Non-finite floats anywhere (scene or rubric metadata, grader configuration)
-    are written as strings, as non-finite action values are, so one NaN never
-    costs the trial its record.
+    任意位置的(Scene 或 rubric 元数据、grader 配置中的)非有限浮点数
+    都写成字符串,与非有限动作值的处理一致,这样一个 NaN 永远不会
+    让 trial 丢失它的记录。
     """
     return json.dumps(_finite(value), indent=indent, allow_nan=False, default=_describe)
 
@@ -290,12 +287,12 @@ def _write_record(
     configuration: dict[str, Any],
     action_space: Box,
 ) -> str | None:
-    """Persist one trial's record directory; return it relative to ``log_dir``, or None.
+    """持久化一个 trial 的记录目录;返回其相对 ``log_dir`` 的路径,或 None。
 
-    ``record.json`` holds identity, configuration, termination and events;
-    ``chunks.jsonl`` holds a header line, then one line per produced chunk.
-    Non-finite action values are written as strings (``"nan"``, ``"inf"``) so
-    a chunk that failed the trial is still recorded as the policy produced it.
+    ``record.json`` 保存身份、配置、终止信息与事件;
+    ``chunks.jsonl`` 先写一行 header,之后每个产出的 chunk 占一行。
+    非有限动作值写成字符串(``"nan"``、``"inf"``),因此导致 trial
+    失败的 chunk 仍按 policy 实际产出的样子被记录。
     """
     directory = records_dir / f"{_safe(record.scene_id)}-e{record.epoch}"
     semantics = action_space.semantics
@@ -326,9 +323,9 @@ def _write_record(
         "labels": semantics.dim_labels if semantics is not None else None,
     }
     try:
-        # Values a policy, scorer or rubric supplies (numpy scalars, NaN latencies,
-        # arbitrary metadata) go through _describe, so storage degrades with a
-        # warning instead of escaping eval() and losing the run.
+        # policy、scorer 或 rubric 提供的值(numpy 标量、NaN 延迟、
+        # 任意元数据)都经过 _describe,因此存储会以警告降级,
+        # 而不会逃出 eval() 并丢失这次运行。
         lines = [_record_json(header)]
         lines.extend(
             _record_json(
@@ -345,8 +342,8 @@ def _write_record(
             for chunk in record.chunks
         )
         record_json = _record_json(document, indent=2) + "\n"
-        # Both payloads are encoded before either file is written, so an
-        # encoding failure never leaves a partial record directory behind.
+        # 两份负载都先编码再写任何文件,因此编码失败绝不会
+        # 留下残缺的记录目录。
         _write_atomic(directory / "chunks.jsonl", "\n".join(lines) + "\n")
         _write_atomic(directory / "record.json", record_json)
     except (OSError, ValueError, TypeError, AttributeError) as exc:
@@ -360,11 +357,11 @@ def _write_record(
 
 
 def _git_commit() -> str | None:
-    """HEAD commit of the *current working directory's* repository, if any.
+    """*当前工作目录*所属仓库的 HEAD commit(若存在)。
 
-    This is deliberately the caller's repo (the code driving the eval), not
-    Inspect Robots's own install. A ``-dirty`` suffix is appended when the working
-    tree has uncommitted changes, so a log never silently claims a clean commit.
+    这里刻意取调用方的仓库(驱动评测的代码),而非 Inspect Robots
+    自身的安装。当工作树有未提交的改动时追加 ``-dirty`` 后缀,
+    因此日志绝不会悄无声息地声称一个干净的 commit。
     """
 
     def _git(*args: str) -> subprocess.CompletedProcess[str] | None:
@@ -392,7 +389,7 @@ def _git_commit() -> str | None:
 
 
 class _CriticalSinkError(Exception):
-    """Carry a critical sink's failure past the remaining sinks' fan-out."""
+    """把 critical sink 的失败携带过其余 sink 的扇出过程。"""
 
     def __init__(self, original: Exception) -> None:
         super().__init__(str(original))
@@ -400,12 +397,12 @@ class _CriticalSinkError(Exception):
 
 
 class _Broadcast:
-    """Fan a sink lifecycle out to several sinks, preserving hook order."""
+    """把 sink 生命周期扇出到多个 sink,并保持 hook 顺序。"""
 
     def __init__(self, sinks: list[LogSink]):
         self._sinks = sinks
-        # Critical sinks (the canonical log) are served first, so a failed
-        # final write is known before any sink discards its own record.
+        # critical sink(权威日志)优先被服务,因此最终写入失败会在
+        # 任何 sink 丢弃自己的记录之前被察觉。
         self._ordered = sorted(sinks, key=lambda s: not getattr(s, "critical", False))
         policy_message_hooks: list[Callable[[int, Sequence[Any]], None]] = []
         for sink in sinks:
@@ -413,8 +410,8 @@ class _Broadcast:
             if callable(hook):
                 policy_message_hooks.append(hook)
         self._policy_message_hooks = policy_message_hooks
-        # Transcript hooks that raised this trial: skipped until the next
-        # on_trial_start, preserving plan 0020's per-trial failure latch.
+        # 本 trial 中抛出过异常的 transcript hook:在下一次 on_trial_start
+        # 之前跳过,保持 plan 0020 的按 trial 失败锁存语义。
         self._failed_message_hooks: set[int] = set()
         if policy_message_hooks:
             self.log_policy_messages = self._fan_policy_messages
@@ -427,12 +424,12 @@ class _Broadcast:
         *args: Any,
         may_be_critical: bool = True,
     ) -> bool:
-        """Call one sink hook, isolating its failure; return whether it succeeded.
+        """调用一个 sink hook 并隔离其失败;返回是否成功。
 
-        A failing sink warns instead of aborting the eval or starving the other
-        sinks (#511), unless it declares ``critical = True`` (the canonical
-        ``JsonLogSink``): then the error is re-raised once every sink has been
-        offered the hook, so a lost eval log is never reported as success.
+        失败的 sink 只发出警告,而不中止评测或饿死其余 sink (#511),
+        除非它声明了 ``critical = True``(权威 ``JsonLogSink``):此时
+        错误会在每个 sink 都被提供过该 hook 之后重新抛出,
+        因此丢失的评测日志绝不会被报告为成功。
         """
         try:
             fn(*args)
@@ -451,12 +448,12 @@ class _Broadcast:
         return True
 
     def _fan_out(self, method_name: str, *args: Any, optional: bool = False) -> None:
-        """Offer one hook to every sink, then surface a critical sink's failure.
+        """把一个 hook 提供给每个 sink,然后浮现 critical sink 的失败。
 
-        ``optional`` hooks are duck-typed: sinks without a callable attribute
-        of that name are skipped. Critical sinks run first; if one fails,
-        sinks marked ``discards_on_eval_end`` (the live snapshot, which deletes
-        itself) are skipped so the only surviving record of the run is kept.
+        ``optional`` hook 是鸭子类型的:没有同名可调用属性的 sink 会被
+        跳过。critical sink 先运行;若其中一个失败,标记了
+        ``discards_on_eval_end`` 的 sink (会删除自身的实时快照) 被跳过,
+        从而保住这次运行唯一幸存的记录。
         """
         failure: Exception | None = None
         for s in self._ordered:
@@ -468,8 +465,8 @@ class _Broadcast:
                 and method_name == "on_eval_end"
                 and getattr(s, "discards_on_eval_end", False)
             ):
-                # Keep the record; tell the sink so a later run does not
-                # delete it either (eval_set reuses sinks across tasks).
+                # 保留这份记录;并告知该 sink,使后续运行也不会删除它
+                # (eval_set 会跨 task 复用 sink)。
                 retain = getattr(s, "retain_snapshot", None)
                 if callable(retain):
                     retain()
@@ -494,8 +491,8 @@ class _Broadcast:
             if index in self._failed_message_hooks:
                 continue
             sink = getattr(hook, "__self__", None)
-            # Never critical: rollout downgrades transcript errors to "streaming
-            # off" anyway, so a failing hook just warns and latches for the trial.
+            # 永远不算 critical:反正 rollout 会把 transcript 错误降级为
+            # "流式关闭",因此失败的 hook 只发出警告并在本 trial 内锁存。
             ok = self._safe_call(
                 sink, "log_policy_messages", hook, t, messages, may_be_critical=False
             )
@@ -503,19 +500,19 @@ class _Broadcast:
                 self._failed_message_hooks.add(index)
 
     def bind_spaces(self, action_space: Box, observation_space: ObservationSpace) -> None:
-        """Offer the resolved spaces to sinks that declare a bind_spaces hook.
+        """把解析出的空间提供给声明了 bind_spaces hook 的 sink。
 
-        Duck-typed like ``log_policy_messages``: sinks without the attribute
-        are unaffected, so the sink Protocol is unchanged.
+        与 ``log_policy_messages`` 一样是鸭子类型:没有该属性的 sink
+        不受影响,因此 sink 协议保持不变。
         """
         self._fan_out("bind_spaces", action_space, observation_space, optional=True)
 
     def bind_frames_dir(self, frames_dir: str | None) -> None:
-        """Offer the run's frame directory to sinks that declare the optional hook."""
+        """把本次运行的帧目录提供给声明了该可选 hook 的 sink。"""
         self._fan_out("bind_frames_dir", frames_dir, optional=True)
 
     def bind_scenes(self, scenes: Sequence[Scene]) -> None:
-        """Offer the run's scenes to sinks that declare the optional hook."""
+        """把本次运行的 Scene 提供给声明了该可选 hook 的 sink。"""
         self._fan_out("bind_scenes", scenes, optional=True)
 
     def on_eval_start(self, spec: EvalSpec) -> None:
@@ -538,12 +535,12 @@ class _Broadcast:
 
 
 def _survivor_warning(log: EvalLog) -> str | None:
-    """Describe a "success" whose metrics no clean scene backs, else ``None``.
+    """描述那些没有任何干净 Scene 支撑其指标的 "success",否则返回 ``None``。
 
-    ``fail_on_error`` decides whether errored trials fail the run. When it
-    tolerates them yet every scene errored, the metrics rest on whichever
-    trials survived and can look entirely ordinary (issue #440), so callers
-    and readers are warned instead of the status being overridden.
+    ``fail_on_error`` 决定出错的 trial 是否让运行失败。当它容忍了出错
+    而每个 Scene 又都出错时,指标只能建立在幸存的 trial 之上,却可能
+    看起来完全正常 (issue #440),因此向调用方和读者发出警告,
+    而不是直接改写状态。
     """
     if log.status != "success" or not log.samples:
         return None
@@ -579,99 +576,89 @@ def eval(
     policy_checkpoint: str | None = None,
     benchmark: Benchmark | None = None,
 ) -> list[EvalLog]:
-    """Run ``task`` with ``policy`` on ``embodiment``; return ``[EvalLog]``.
+    """在 ``embodiment`` 上用 ``policy`` 运行 ``task``;返回 ``[EvalLog]``。
 
-    ``task``/``policy``/``embodiment`` may be objects or **registry names**
-    (e.g. ``policy="scripted"``), resolved through the registry — the Inspect-style
-    ergonomic that keeps logs and the CLI reproducible. An embodiment resolved
-    from a registry name is owned by ``eval()`` and is closed when the run
-    finishes (even on a halt); a caller-constructed embodiment object stays
-    open — the caller owns its lifecycle.
+    ``task``/``policy``/``embodiment`` 可以是对象,也可以是**注册表名称**
+    (如 ``policy="scripted"``),经注册表解析。这是 Inspect 风格的易用性
+    设计,让日志和 CLI 保持可复现。由注册表名称解析出的 embodiment 归
+    ``eval()`` 所有,会在运行结束时被关闭(即使中途停止);调用方构造的
+    embodiment 对象保持打开,其生命周期归调用方负责。
 
-    ``seed=None`` draws a fresh seed from the OS and records it in the log, so
-    an "unseeded" run remains reproducible after the fact (and is distinct from
-    ``seed=0``).
+    ``seed=None`` 会从操作系统抽取一个新种子并记入日志,因此一次
+    "未设种子"的运行事后仍可复现(且与 ``seed=0`` 相区分)。
 
-    ``fail_on_error`` follows Inspect semantics for ``PolicyError`` (``True`` =
-    fail on first, ``False`` = never, ``0<x<1`` = proportion, ``x>1`` = count),
-    checked after every trial. ``EmbodimentFault``/``SafetyAbort`` always halt
-    regardless. Errored trials are recorded (with their partial trajectory
-    delivered to sinks) but never scored, so a failed trial cannot masquerade
-    as data in the metrics; it stays visible via ``SceneResult.status`` and an
-    empty entry in ``SceneResult.epochs``.
+    ``fail_on_error`` 对 ``PolicyError`` 遵循 Inspect 语义(``True`` =
+    首次出错即失败,``False`` = 永不,``0<x<1`` = 比例,``x>1`` = 次数),
+    在每个 trial 之后检查。``EmbodimentFault``/``SafetyAbort`` 无论如何
+    都会中止。出错的 trial 会被记录(其部分轨迹会送达 sink),但永不
+    参与打分,因此失败的 trial 无法伪装成指标中的数据;它通过
+    ``SceneResult.status`` 和 ``SceneResult.epochs`` 中的空条目保持可见。
 
-    A run in which **every** trial errored (nothing was scored) always ends
-    with ``status == "error"``, regardless of ``fail_on_error``. A run in which
-    no scene completed cleanly keeps the status ``fail_on_error`` gives it, but
-    emits a ``UserWarning`` (issue #440): its metrics may rest on a surviving
-    minority of trials.
+    一次**所有** trial 都出错的运行(没有任何东西被打分)总是以
+    ``status == "error"`` 结束,与 ``fail_on_error`` 无关。一次没有
+    Scene 干净完成的运行保留 ``fail_on_error`` 赋予它的状态,但会发出
+    ``UserWarning`` (issue #440):其指标可能建立在少数幸存的 trial 之上。
 
-    Ctrl-C during a rollout records the partial trial and writes a log with
-    ``status == "cancelled"``, then re-raises the interrupt (as a
-    ``KeyboardInterrupt`` subclass chaining the original) after
-    ``on_eval_end`` completes. An interrupt outside the rollout
-    call (during scoring, reducers, or log assembly), or a second interrupt
-    during the cancellation handlers, may still prevent the log from being
-    written.
+    rollout 期间按下 Ctrl-C 会记录这个不完整的 trial 并写出一份
+    ``status == "cancelled"`` 的日志,然后在 ``on_eval_end`` 完成后
+    重新抛出该中断(作为链接原中断的 ``KeyboardInterrupt`` 子类)。
+    在 rollout 调用之外(打分、reducer 或日志组装期间)发生的中断,
+    或取消处理过程中的第二次中断,仍可能阻止日志被写出。
 
-    When ``store_frames`` is set, camera frames are streamed to
-    ``<log_dir>/frames`` as binary side-cars (R5) rather than kept in memory.
+    设置 ``store_frames`` 时,相机帧以二进制 side-car (R5) 的形式流式
+    写入 ``<log_dir>/frames``,而不是留在内存中。
 
-    ``store_actions`` defaults to ``True`` and writes each trial's complete
-    executed action sequence to ``<log_dir>/actions`` as an atomic JSONL
-    side-car. The ``actions`` trial-metadata key is framework-reserved. Set
-    ``store_actions`` to ``False`` to disable these files.
+    ``store_actions`` 默认为 ``True``,把每个 trial 完整执行的动作序列
+    以原子 JSONL side-car 的形式写入 ``<log_dir>/actions``。
+    ``actions`` 这个 trial 元数据 key 由框架保留。将 ``store_actions``
+    设为 ``False`` 可禁用这些文件。
 
-    ``store_records`` defaults to ``True`` and writes one directory per trial
-    under ``<log_dir>/records/<run>/``: ``record.json`` (the record id, the
-    resolved per-trial configuration with credential-like values redacted, the
-    termination, and every event) and ``chunks.jsonl`` (every action chunk as
-    the policy produced it, with its inference latency). The log names each
-    trial's directory in ``SceneResult.record_dirs``. A write failure degrades
-    to a ``RuntimeWarning``.
+    ``store_records`` 默认为 ``True``,在 ``<log_dir>/records/<run>/`` 下
+    为每个 trial 写一个目录:``record.json``(记录 id、解析出的该 trial
+    配置(凭据类的值已被遮蔽)、终止信息和全部事件)以及
+    ``chunks.jsonl``(policy 实际产出的每个动作 chunk 及其推理延迟)。
+    日志在 ``SceneResult.record_dirs`` 中列出每个 trial 的目录。
+    写入失败会降级为 ``RuntimeWarning``。
 
-    ``benchmark`` records the [`Benchmark`][inspect_robots.benchmark.Benchmark]
-    this task runs in (its name and version) as ``EvalSpec.benchmark``;
-    [`eval_benchmark`][inspect_robots.benchmark.eval_benchmark] sets it.
+    ``benchmark`` 把这个 task 所属的
+    [`Benchmark`][inspect_robots.benchmark.Benchmark](其名称与版本)
+    记录为 ``EvalSpec.benchmark``;
+    由 [`eval_benchmark`][inspect_robots.benchmark.eval_benchmark] 设置。
 
-    ``guard`` is a guard object, or a list of registered guard specs
-    (``"clamp"``, ``"delta-limit:max_delta=0.02"``) and guard objects applied
-    in order; ``None`` passes every action through.
+    ``guard`` 是一个 guard 对象,或一个由已注册的 guard 规格
+    (``"clamp"``、``"delta-limit:max_delta=0.02"``)与 guard 对象组成的
+    列表,按顺序应用;``None`` 表示放行所有动作。
 
-    ``operator_input`` supplies attended-console input; ``None`` disables the channel.
+    ``operator_input`` 提供有人值守控制台的输入;``None`` 禁用该通道。
 
-    Before a grader runs, an embodiment's optional duck-typed
-    ``observe_parked()`` hook may move the robot to its parked/rest pose so the
-    cameras see the scene unobstructed and return one fresh ``Observation``.
-    Returning ``None`` declines. Other failures degrade with a
-    ``RuntimeWarning`` and grading uses the last-step frames, except
-    ``SafetyAbort`` and ``EmbodimentFault``, which halt the eval.
+    在 grader 运行之前,embodiment 可选的鸭子类型 ``observe_parked()``
+    hook 可把机器人移动到停放/休息位姿,使相机无遮挡地看到场景,
+    并返回一条新鲜的 ``Observation``。返回 ``None`` 表示拒绝。其他失败
+    会降级为 ``RuntimeWarning`` 并改用最后一步的帧进行打分,但
+    ``SafetyAbort`` 和 ``EmbodimentFault`` 除外,它们会中止评测。
 
-    ``before_scoring`` is called exactly once per trial that will be scored
-    (never for errored or cancelled trials, which are recorded but not
-    scored), after the rollout returns and before the scorers run. It may
-    mutate the record — e.g. capture ``Record.operator_judgement`` (R6)
-    so the ``operator`` scorer can read it, and ``Record.operator_note``
-    alongside it, which is recorded but never scored. Exceptions it raises
-    propagate to the caller. Note this fires on the *other* side of scoring
-    from ``LogSink.on_trial_end``.
+    对每个将要被打分的 trial,``before_scoring`` 恰好被调用一次
+    (出错或取消的 trial 会被记录但不参与打分,不会触发它),时机在
+    rollout 返回之后、scorer 运行之前。它可以改写记录,例如捕获
+    ``Record.operator_judgement`` (R6) 供 ``operator`` scorer 读取,
+    以及一并捕获 ``Record.operator_note``(会被记录但永不参与打分)。
+    它抛出的异常会传播给调用方。注意它与 ``LogSink.on_trial_end``
+    分别位于打分的*两侧*。
 
-    ``grader`` is the component form of the same seam: a
-    [`Grader`][inspect_robots.grader.Grader] object or registry name whose
-    ``grade`` method becomes the pre-scoring hook. Pass either ``grader`` or
-    ``before_scoring``, not both (``ConfigError``); disable grading with
-    ``grader=None`` (the registry name ``"none"`` is CLI vocabulary, not an
-    API value).
+    ``grader`` 是同一接缝的组件形式:一个
+    [`Grader`][inspect_robots.grader.Grader] 对象或注册表名称,其
+    ``grade`` 方法成为打分前的 hook。``grader`` 与 ``before_scoring``
+    二选一,不可都传 (``ConfigError``);用 ``grader=None`` 关闭打分
+    (注册表名 ``"none"`` 是 CLI 词汇,不是 API 取值)。
 
-    Raises [`CompatibilityError`][inspect_robots.errors.CompatibilityError] (fail fast, before any
-    rollout) if the policy and embodiment are incompatible, and
-    [`ConfigError`][inspect_robots.errors.ConfigError] for an invalid epoch reducer
-    (including ``pass_at_<k>`` with fewer than ``k`` planned epochs) or a
-    grader whose ``preflight()`` request is rejected (checked before any
-    string component is resolved). A trial the grader tried and failed to
-    grade is scored as an abstention by the ``operator`` scorer, and the run
-    then ends with ``status == "error"`` and an "N of M trial(s) ungraded"
-    message.
+    若 policy 与 embodiment 不兼容,抛出
+    [`CompatibilityError`][inspect_robots.errors.CompatibilityError]
+    (在任何 rollout 之前快速失败);若 epoch reducer 无效(包括
+    ``pass_at_<k>`` 的计划 Epoch 数少于 ``k`` 的情形),或 grader 的
+    ``preflight()`` 请求被拒绝(在任何字符串组件被解析之前检查),
+    抛出 [`ConfigError`][inspect_robots.errors.ConfigError]。grader 尝试
+    打分但失败的 trial 会被 ``operator`` scorer 记为弃权,运行随后以
+    ``status == "error"`` 和一条 "N of M trial(s) ungraded" 消息结束。
     """
     if not isinstance(fail_on_error, bool) and not (
         isinstance(fail_on_error, (int, float))
@@ -685,8 +672,8 @@ def eval(
     from inspect_robots.registry import resolve
 
     before_scoring, resolved_grader = _grading_hook(grader, before_scoring)
-    # Before resolving string components: a grader that would reject every
-    # trial must fail before any robot connection is opened (plan 0085).
+    # 在解析字符串组件之前:会拒绝所有 trial 的 grader 必须在打开
+    # 任何机器人连接之前就失败 (plan 0085)。
     _preflight_grader(resolved_grader)
     owns_embodiment = isinstance(embodiment, str)
     task = cast(Task, resolve("task", task)) if isinstance(task, str) else task
@@ -720,8 +707,8 @@ def eval(
             benchmark=benchmark,
         )
     finally:
-        # Close what we opened: a registry-resolved embodiment is released even
-        # when the run halts, so a real robot never leaks its connection.
+        # 关闭我们打开的东西:注册表解析出的 embodiment 即使在运行
+        # 中止时也会被释放,因此真实机器人绝不会泄漏连接。
         if owns_embodiment:
             embodiment.close()
 
@@ -749,52 +736,50 @@ def _run_eval(
     policy_checkpoint: str | None = None,
     benchmark: Benchmark | None = None,
 ) -> list[EvalLog]:
-    """The body of [`eval`][inspect_robots.eval.eval], after resolution/ownership."""
+    """[`eval`][inspect_robots.eval.eval] 的主体,在解析与所有权确定之后。"""
     from inspect_robots.logging.json_log import JsonLogSink
     from inspect_robots.session import adopts_embodiment_verdict
     from inspect_robots.types import Observation
 
-    # Embodiment-adaptive policies (plan 0008 §3c): an optional bind() hook
-    # runs before the compatibility check so the policy can adopt the
-    # embodiment's spaces. Duck-typed — bind is not part of the Policy
-    # Protocol, so existing policies are untouched.
+    # 适应 embodiment 的 policy (plan 0008 §3c):可选的 bind() hook 在
+    # 兼容性检查之前运行,让 policy 可以采用 embodiment 的空间。
+    # 鸭子类型:bind 不属于 Policy 协议,因此既有 policy 不受影响。
     bind = getattr(policy, "bind", None)
     if callable(bind):
         bind(embodiment.info)
     _bind_contributed_tools(policy, embodiment)
 
-    # Fail fast on incompatible pairings before touching any hardware/sim.
-    # This also validates the embodiment rate needed by a seconds-based task
-    # before the resolved horizon is exposed to an adapter (plan 0026).
+    # 在接触任何硬件/仿真之前,对不兼容的配对快速失败。
+    # 这还会在解析出的 horizon 暴露给适配器之前,校验按秒计时的
+    # task 所需的 embodiment 频率 (plan 0026)。
     report = assert_compatible(policy, embodiment, task, remap=remap)
-    # Soft mismatches (e.g. action-frame differences) permit rollout with
-    # reduced guarantees, but the caller must see them: surface every
-    # warning issue as a Python UserWarning instead of silently dropping
-    # the report (issue #593).
+    # 软性不匹配(如动作坐标系差异)允许以降低的保证进行 rollout,
+    # 但调用方必须看到它们:把每个警告项浮现为 Python UserWarning,
+    # 而不是悄悄丢弃这份报告 (issue #593)。
     for issue in report.warnings:
         warnings.warn(
             f"compatibility warning [{issue.code}]: {issue.message}",
             UserWarning,
-            stacklevel=3,  # point at the caller's eval(...) call, like the survivor warning
+            stacklevel=3,  # 指向调用方的 eval(...) 调用,与幸存者警告一致
         )
     task_envelope = task.resolve_envelope(embodiment.info.control_hz)
 
-    # Horizon-aware embodiments (plan 0013): an optional bind_task() hook runs
-    # after compatibility so the adapter receives the resolved rollout
-    # envelope (e.g. for an operator countdown) before any hardware is
-    # touched. Duck-typed — bind_task is not part of the Embodiment Protocol.
+    # 感知 horizon 的 embodiment (plan 0013):可选的 bind_task() hook 在
+    # 兼容性检查之后运行,使适配器在接触任何硬件之前收到解析出的
+    # rollout 包络(例如用于操作员倒计时)。鸭子类型:bind_task 不属于
+    # Embodiment 协议。
     bind_task = getattr(embodiment, "bind_task", None)
     if callable(bind_task):
         bind_task(task_envelope)
 
-    # Horizon-aware policies (plan 0013 anticipated this): optional bind_task() hook
+    # 感知 horizon 的 policy (plan 0013 已预见到这一点):可选的 bind_task() hook
     policy_bind_task = getattr(policy, "bind_task", None)
     if callable(policy_bind_task):
         policy_bind_task(task_envelope)
 
     epoch_spec = task.epoch_spec
-    # Resolve every scene's rubric scorers before any rollout, so a bad registry
-    # name or a duplicate fails fast instead of after robot time is spent.
+    # 在任何 rollout 之前解析出每个 Scene 的 rubric scorer,使错误的
+    # 注册表名称或重复项快速失败,而不是在耗费了机器人时间之后。
     scene_rubrics = {scene.id: task.rubrics_for(scene) for scene in task.scenes}
     scene_scorers = {
         scene_id: [(rubric.name, rubric.resolve_scorer()) for rubric in rubrics]
@@ -803,13 +788,13 @@ def _run_eval(
     rubric_names = list(
         dict.fromkeys(name for pairs in scene_scorers.values() for name, _ in pairs)
     )
-    # Fail fast on an unknown/invalid epoch reducer, before any rollout runs.
+    # 在任何 rollout 运行之前,对未知/无效的 epoch reducer 快速失败。
     try:
         get_reducer(epoch_spec.reducer)
     except ValueError as exc:
         raise ConfigError(str(exc)) from exc
-    # A reducer that needs more epochs than planned can never succeed; say so
-    # before spending robot time. Abstentions are still checked at scoring.
+    # 需要比计划更多 Epoch 的 reducer 绝不可能成功;在耗费机器人时间
+    # 之前言明。弃权仍在打分阶段检查。
     min_epochs = reducer_min_epochs(epoch_spec.reducer)
     if epoch_spec.count < min_epochs:
         raise ConfigError(
@@ -818,8 +803,8 @@ def _run_eval(
         )
 
     if seed is None:
-        # Draw and record a real seed so the run stays reproducible after the
-        # fact; None must not silently alias seed=0 (see derive_seed).
+        # 抽取并记录一个真实种子,使运行事后仍可复现;None 绝不能悄悄
+        # 等同于 seed=0 (见 derive_seed)。
         seed = int.from_bytes(os.urandom(4), "little")
 
     sink_list: list[LogSink] = sinks if sinks is not None else [JsonLogSink(log_dir)]
@@ -829,9 +814,8 @@ def _run_eval(
         guard = build_guard(guard, embodiment.info.action_space)
     guard = cast(Guard | None, guard) or PassThroughGuard()
 
-    # One subdirectory per run: trial ids repeat across runs (scene-epoch),
-    # so a shared directory would silently overwrite the previous run's
-    # frames or transcripts.
+    # 每次运行一个子目录:trial id 会跨运行重复 (scene-epoch),
+    # 共享目录会悄悄覆盖上一次运行的帧或 transcript。
     run_stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S") + f"_{uuid.uuid4().hex[:8]}"
 
     frame_store: FrameStore | None = None
@@ -909,17 +893,17 @@ def _run_eval(
     halted = False
     stopped = False
     cancelled_exc: _CancelledTrial | None = None
-    # A SafetyAbort/EmbodimentFault raised by an evaluation-interface hook
-    # (outside any trial) is re-raised once the log is written, so eval_set()
-    # stops admitting tasks to a platform that just faulted.
+    # 由评测接口 hook(在任何 trial 之外)抛出的 SafetyAbort/
+    # EmbodimentFault 会在日志写出后重新抛出,因此 eval_set() 会停止
+    # 向刚刚故障的平台继续派发 task。
     halt_exc: BaseException | None = None
-    # A proportion threshold is a share of the whole eval, so the denominator is
-    # every trial the run intends to attempt. Using the completed-so-far count
-    # made the first error 1/1 = 100%, which trips any threshold below 1.
+    # 比例阈值是占整个评测的份额,因此分母是本次运行打算尝试的全部
+    # trial。若用"迄今完成数"作分母,首个错误就是 1/1 = 100%,
+    # 会触发任何低于 1 的阈值。
     planned_trials = len(task.scenes) * epoch_spec.count
     for scene in task.scenes:
         rubrics = scene_rubrics[scene.id]
-        # Graders read the scene's effective rubrics, the task's merged with its own.
+        # grader 读取该 Scene 的生效 rubric,即 task 的 rubric 与其自身合并后的结果。
         graded_scene = replace(scene, rubrics=rubrics)
         per_scorer_scores: dict[str, list[Score]] = {
             name: [] for name, _ in scene_scorers[scene.id]
@@ -942,9 +926,9 @@ def _run_eval(
 
         for epoch in range(epoch_spec.count):
             trial_seed = derive_seed(seed, scene.init_seed, epoch)
-            # The evaluation interface runs before the trial exists: a failed
-            # check stops the run with no trial recorded (a failed home() is
-            # parked first, since it may have moved the platform).
+            # 评测接口在 trial 存在之前运行:失败的检查会停止运行且不
+            # 记录任何 trial(失败的 home() 会先执行 park,因为它可能
+            # 已经移动了平台)。
             not_ready, pre_trial_halt = _before_trial(embodiment, scene, epoch)
             if not_ready is not None:
                 halt_exc = halt_exc or pre_trial_halt
@@ -957,8 +941,8 @@ def _run_eval(
             try:
                 bus.on_trial_start(scene.id, epoch)
             except Exception:
-                # A critical sink failing after home() moved the platform:
-                # park it before the failure leaves eval().
+                # home() 已移动平台之后 critical sink 失败的情形:
+                # 在失败逃出 eval() 之前先 park。
                 _park_before_escape(embodiment)
                 raise
             record: Record | None = None
@@ -1006,8 +990,8 @@ def _run_eval(
                     cancelled_exc = exc
                     record = exc.record
                 except (EmbodimentFault, SafetyAbort) as exc:
-                    # Hardware/safety failures always halt the whole eval; the
-                    # partial trial record (if any) is preserved below.
+                    # 硬件/安全失败总是中止整个评测;不完整的 trial
+                    # 记录(若有)会在下方保留。
                     status = "error"
                     error = f"{type(exc).__name__}: {exc}"
                     scene_status = "error"
@@ -1026,9 +1010,9 @@ def _run_eval(
                         error=scene_error,
                     )
                 except Exception:
-                    # Anything else rollout() passes through (a frame store or
-                    # critical sink failing mid-trial, a configuration error from
-                    # the policy) still leaves a moved platform: park it first.
+                    # rollout() 透传的其他任何异常(帧存储或 critical sink
+                    # 在 trial 中途失败、来自 policy 的配置错误)都仍留下
+                    # 一个已移动的平台:先 park。
                     _park_before_escape(embodiment)
                     raise
 
@@ -1037,9 +1021,9 @@ def _run_eval(
                 total_steps += len(record.steps)
                 all_latencies.extend(record.inference_latencies)
                 if record.status != "success":
-                    # Non-successful trials are not scored: a partial trial
-                    # must not masquerade as data (e.g. an inf min-distance
-                    # poisoning the metric mean). It stays visible via status.
+                    # 未成功的 trial 不参与打分:不完整的 trial 绝不能
+                    # 伪装成数据(例如一个 inf 最小距离会污染指标均值)。
+                    # 它通过 status 保持可见。
                     epoch_dicts.append({})
                     if record.status == "error":
                         errored_trials += 1
@@ -1048,9 +1032,9 @@ def _run_eval(
                     notes.append(None)
                 else:
                     if before_scoring is not None:
-                        # The only trials the hook sees are the ones scorers
-                        # will read — an operator verdict on a crashed trial
-                        # would be dead data (errored trials are never scored).
+                        # hook 只会看到 scorer 将要读取的那些 trial;
+                        # 对崩溃的 trial 给出的操作员判定是无效数据
+                        # (出错的 trial 永不参与打分)。
                         if record.operator_judgement is None and not adopts_embodiment_verdict(
                             record, graded_scene
                         ):
@@ -1083,8 +1067,8 @@ def _run_eval(
                         try:
                             before_scoring(record, graded_scene)
                         except Exception:
-                            # Not BaseException: a Ctrl-C at the judgement prompt
-                            # is a cancel, and a cancelled run is never parked.
+                            # 不捕获 BaseException:在判定提示处按下
+                            # Ctrl-C 属于取消,而取消的运行绝不执行 park。
                             _park_before_escape(embodiment)
                             raise
                         graded_attempts += 1
@@ -1102,22 +1086,22 @@ def _run_eval(
                                 and rubric_name != judged
                                 and _reads_judgement(scorer)
                             ):
-                                # One verdict per trial: it counts for the rubric
-                                # it was given for; the others abstain until judged.
+                                # 每个 trial 只有一份判定:它计入它被给出的
+                                # 那个 rubric;其余 rubric 在被判定之前弃权。
                                 score = Score(value=None, explanation="not judged in the run")
                             else:
                                 score = scorer(record, scene.target)
                             value = value_to_float(score.value)
                         except (SafetyAbort, EmbodimentFault):
-                            # Halt signals are not scoring errors: containing
-                            # them here would let the next rollout start after
-                            # an explicit safety abort or a hardware fault.
+                            # 中止信号不是打分错误:若在这里吞掉它们,
+                            # 明确的安全中止或硬件故障之后仍会开始
+                            # 下一次 rollout。
                             _park_before_escape(embodiment)
                             raise
                         except Exception as exc:
-                            # A scorer failure degrades to an error log - it must
-                            # never crash the eval and lose the trials that ran.
-                            # Shorthand rubrics carry their scorer's name: say it once.
+                            # scorer 失败降级为一条错误日志:它绝不能使评测
+                            # 崩溃并丢失已运行的 trial。简写 rubric 的名字
+                            # 就是其 scorer 的名字:只说一次。
                             subject = (
                                 f"scorer {scorer.name!r}"
                                 if rubric_name == scorer.name
@@ -1137,24 +1121,23 @@ def _run_eval(
                         if value is None:
                             abstentions[rubric_name] = abstentions.get(rubric_name, 0) + 1
                     epoch_dicts.append(epoch_values)
-                    # Captured at the same instant as the judgement, on purpose:
-                    # these fields are documented as strictly parallel, so a later
-                    # mutation (e.g. from policy.on_trial_end) must not be able
-                    # to reach one of them and miss the others.
+                    # 刻意与判定在同一时刻捕获:这些字段被规定为严格平行,
+                    # 因此之后的修改(如来自 policy.on_trial_end)绝不能
+                    # 只改到其中一个而漏掉其余。
                     judgements.append(record.operator_judgement)
                     judgement_sources.append(judgement_source(record))
                     notes.append(record.operator_note)
 
-                # A never-reset trial must not persist the previous trial's
-                # policy state under this trial's identity.
+                # 从未复位的 trial 绝不能把上一个 trial 的 policy 状态
+                # 挂在本 trial 的身份之下。
                 if not policy_start_failed:
                     on_trial_end = getattr(policy, "on_trial_end", None)
                     if callable(on_trial_end):
                         try:
                             on_trial_end(record, log_dir, run_stamp)
                         except Exception as exc:
-                            # Named `detail`, not `note`: a grader's note is a
-                            # different thing entirely and is collected just above.
+                            # 命名为 `detail` 而非 `note`:grader 的 note 是
+                            # 完全不同的东西,已在上方收集。
                             detail = f"policy.on_trial_end failed: {exc}"
                             scene_status = "error"
                             scene_error = (
@@ -1224,16 +1207,15 @@ def _run_eval(
                         _park_before_escape(embodiment)
                     raise
 
-            # Park after every trial that ran, so the scene can be reset by hand,
-            # and after a policy that failed to start: home() already moved the
-            # platform. A cancelled run is left to close(): the operator asked
-            # it to stop.
+            # 在每个已运行的 trial 之后 park,使场景可以被手工复位;在
+            # 启动失败的 policy 之后也要 park:home() 已经移动了平台。
+            # 取消的运行交给 close() 处理:操作员要求它停止。
             if cancelled_exc is None:
                 park_failure, park_halt = _park(embodiment)
                 if park_failure is not None and halted:
                     warnings.warn(park_failure, RuntimeWarning, stacklevel=2)
-                    # The trial's own halt ends only this task, but a faulted
-                    # park means the platform itself must not run another one.
+                    # trial 自身的中止只结束这个 task,但 park 故障意味着
+                    # 平台本身绝不能再运行下一个。
                     halt_exc = halt_exc or park_halt
                 elif park_failure is not None:
                     status = "error"
@@ -1249,8 +1231,8 @@ def _run_eval(
                 stopped = True
                 break
             if _should_fail(fail_on_error, error_count, planned_trials):
-                # Checked after every trial, so fail_on_error=True stops at the
-                # first PolicyError instead of finishing the scene's epochs.
+                # 在每个 trial 之后检查,因此 fail_on_error=True 会在首个
+                # PolicyError 处停止,而不是跑完该 Scene 的全部 Epoch。
                 status = "error"
                 error = f"fail_on_error threshold exceeded ({error_count} errors)"
                 stopped = True
@@ -1265,9 +1247,9 @@ def _run_eval(
                     reduce_scores(epoch_spec.reducer, scene_scores).value
                 )
             except Exception as exc:
-                # A reducer failure (e.g. pass_at_k over fewer epochs than k
-                # after a halt, or mean over categorical scores) degrades to an
-                # error log — it must never crash the eval and lose the log.
+                # reducer 失败(例如中止后可用 Epoch 数少于 k 时仍用
+                # pass_at_k,或对类别分数求均值)降级为一条错误日志:
+                # 它绝不能使评测崩溃并丢失这份日志。
                 detail = f"reducer {epoch_spec.reducer!r} failed for rubric {name!r}: {exc}"
                 scene_status = "error"
                 scene_error = detail if scene_error is None else f"{scene_error}; {detail}"
@@ -1302,17 +1284,16 @@ def _run_eval(
             break
 
     if status == "success" and total_trials > 0 and errored_trials == total_trials:
-        # Every trial errored: there is no surviving data for fail_on_error's
-        # flaky-trial tolerance to protect, and a "success" log would hide a
-        # total failure (issue #73).
+        # 每个 trial 都出错了:没有幸存数据可供 fail_on_error 的偶发
+        # 容错机制保护,而一份 "success" 日志会掩盖一次彻底的失败
+        # (issue #73)。
         status = "error"
         error = f"all {total_trials} trial(s) errored; nothing was scored"
 
     if ungraded_trials:
-        # The grader tried and failed on these trials (plan 0085). They abstain
-        # rather than score as failures, but a run with ungraded trials must
-        # never read as a clean success. A more specific error keeps its
-        # message and gains the count.
+        # grader 在这些 trial 上尝试打分但失败了 (plan 0085)。它们记为
+        # 弃权而非判负,但含未打分 trial 的运行绝不能读作干净的成功。
+        # 更具体的错误保留其消息并附上数量。
         count = f"{ungraded_trials} of {graded_attempts} trial(s) ungraded"
         if status == "success":
             status = "error"
@@ -1324,8 +1305,8 @@ def _run_eval(
     for name in rubric_names:
         vals = [sr.reduced[name] for sr in scene_results if name in sr.reduced]
         if vals:
-            # Abstentions carry no verdict, so they are left out of the mean;
-            # a rubric whose scorer abstained on every scene reports None, not 0.0.
+            # 弃权不携带判定,因此不计入均值;若某 rubric 的 scorer 在
+            # 每个 Scene 上都弃权,则报告 None 而非 0.0。
             voted = [v for v in vals if v is not None]
             metrics[name] = mean(voted) if voted else None
 
@@ -1356,9 +1337,9 @@ def _run_eval(
     try:
         bus.on_eval_end(log)
     except Exception as exc:
-        # A failed final write must not swallow the user's Ctrl-C or a hook
-        # halt: eval_set would otherwise treat the OSError as a task error and
-        # continue on a platform that asked to stop.
+        # 失败的最终写入绝不能吞掉用户的 Ctrl-C 或 hook 中止:否则
+        # eval_set 会把 OSError 当作 task 错误,并在一个已要求停止的
+        # 平台上继续运行。
         if cancelled_exc is not None:
             raise cancelled_exc from exc
         if halt_exc is not None:
@@ -1370,7 +1351,7 @@ def _run_eval(
     if cancelled_exc is not None:
         raise cancelled_exc
     if halt_exc is not None:
-        # The log is written; the caller can still reach it from the halt.
+        # 日志已写出;调用方仍可通过这个中止异常拿到它。
         with contextlib.suppress(AttributeError):
             halt_exc.log = log  # type: ignore[attr-defined]
         raise halt_exc
@@ -1378,11 +1359,11 @@ def _run_eval(
 
 
 def _bind_contributed_tools(policy: Policy, embodiment: Embodiment) -> None:
-    """Hand the embodiment's optional ``contribute_tools`` library to a policy that takes tools.
+    """把 embodiment 可选的 ``contribute_tools`` 工具库交给接受工具的 policy。
 
-    Both hooks are duck-typed: an embodiment may offer
-    ``contribute_tools(action_space) -> ToolLibrary`` and a tool-using policy
-    ``bind_tools(library)``. Nothing happens unless both exist.
+    两个 hook 都是鸭子类型:embodiment 可提供
+    ``contribute_tools(action_space) -> ToolLibrary``,使用工具的 policy
+    可提供 ``bind_tools(library)``。两者缺一就什么都不发生。
     """
     from inspect_robots.tools import ToolLibrary
 
@@ -1403,26 +1384,26 @@ _EVALUATION_HOOKS = ("health", "prepare_trial", "home", "park")
 
 
 def _evaluation_interface(embodiment: Embodiment) -> list[str]:
-    """The evaluation-interface hooks this embodiment offers, in call order."""
+    """该 embodiment 提供的评测接口 hook,按调用顺序排列。"""
     return [name for name in _EVALUATION_HOOKS if callable(getattr(embodiment, name, None))]
 
 
 def _before_trial(
     embodiment: Embodiment, scene: Scene, epoch: int
 ) -> tuple[str | None, BaseException | None]:
-    """Run ``health``, ``prepare_trial`` and ``home`` if offered; return why not to start.
+    """运行 ``health``、``prepare_trial`` 和 ``home``(若提供);返回不应启动的原因。
 
-    Any exception, a failed ``HealthReport`` or a not-ready ``Readiness`` stops
-    the run: starting a trial on a platform that just said no is never safe.
-    The second value is a raised ``SafetyAbort``/``EmbodimentFault``, which
-    ``eval()`` re-raises after writing its log so ``eval_set()`` stops too.
+    任何异常、失败的 ``HealthReport`` 或未就绪的 ``Readiness`` 都会停止
+    本次运行:在一个刚说了"不"的平台上启动 trial 绝不安全。
+    第二个返回值是被抛出的 ``SafetyAbort``/``EmbodimentFault``,
+    ``eval()`` 会在写出日志后重新抛出它,使 ``eval_set()`` 也停下来。
     """
     failure = _before_trial_message(embodiment, scene, epoch)
     return (None, None) if failure is None else failure
 
 
 def _halt_of(exc: BaseException) -> BaseException | None:
-    """``exc`` when it is a halt signal (``SafetyAbort``/``EmbodimentFault``), else None."""
+    """当 ``exc`` 是中止信号(``SafetyAbort``/``EmbodimentFault``)时返回它,否则返回 None。"""
     return exc if isinstance(exc, (SafetyAbort, EmbodimentFault)) else None
 
 
@@ -1472,8 +1453,8 @@ def _before_trial_message(
             home()
         except Exception as exc:
             message = f"embodiment.home() failed before {trial}: {type(exc).__name__}: {exc}"
-            # home() may have moved the platform before failing, so it is parked
-            # like any trial that ran; park is documented as safe after a fault.
+            # home() 在失败之前可能已经移动了平台,因此像任何已运行的
+            # trial 一样执行 park;park 被规定为故障后依然安全。
             park_failure, park_halt = _park(embodiment)
             text = message if park_failure is None else f"{message}; {park_failure}"
             return text, _halt_of(exc) or park_halt
@@ -1481,22 +1462,22 @@ def _before_trial_message(
 
 
 def _reads_judgement(scorer: object) -> bool:
-    """Whether ``scorer`` scores from the trial's recorded judgement (the operator family)."""
+    """``scorer`` 是否依据该 trial 记录的判定打分(operator 家族)。"""
     return callable(getattr(scorer, "score_annotations", None))
 
 
 def _judged_rubric(record: Record, scorers: Sequence[tuple[str, object]]) -> str | None:
-    """Which judgement rubric the trial's single verdict belongs to, when there are several.
+    """当存在多个判定类 rubric 时,该 trial 的唯一判定归属哪一个。
 
-    ``None`` with at most one judgement rubric or no verdict: the verdict then
-    applies as before. Otherwise the grader's ``metadata["judged_rubric"]``
-    when it names one of them, else the first; the choice is recorded there so
-    re-scoring from annotations scopes the verdict the same way.
+    至多一个判定类 rubric 或没有判定时返回 ``None``:判定照旧生效。
+    否则取 grader 的 ``metadata["judged_rubric"]`` 中指名的一个,
+    未指名则取第一个;该选择被记录在元数据中,使依据标注重新
+    打分时以同样方式限定判定的归属。
     """
     names = [name for name, scorer in scorers if _reads_judgement(scorer)]
     if len(names) < 2 or record.operator_judgement is None:
-        # The verdict applies unscoped; drop any grader hint so annotations
-        # lifted from the log scope it exactly as this eval scored it.
+        # 判定不加限定地生效;丢弃任何 grader 提示,使从日志中提取的
+        # 标注严格按本次评测的打分方式来限定判定。
         record.metadata.pop("judged_rubric", None)
         return None
     chosen = record.metadata.get("judged_rubric")
@@ -1506,23 +1487,22 @@ def _judged_rubric(record: Record, scorers: Sequence[tuple[str, object]]) -> str
 
 
 def _park_before_escape(embodiment: Embodiment) -> None:
-    """Park after a trial whose grading or scoring is about to raise out of ``eval()``.
+    """在打分或评分即将抛出异常逃出 ``eval()`` 的 trial 之后执行 park。
 
-    The robot moved during the trial, so it is parked as a completed trial
-    would be; a park failure is warned about, never allowed to replace the
-    exception that is escaping.
+    机器人在 trial 期间移动过,因此像正常完成的 trial 一样执行 park;
+    park 失败只发出警告,绝不允许取代正在逃出的那个异常。
     """
     failure, halt = _park(embodiment)
     if halt is not None:
-        # A faulted park outranks the escaping error: eval_set() must stop
-        # before another task touches the platform.
+        # 故障的 park 优先级高于正在逃出的错误:在另一个 task 触碰
+        # 平台之前,eval_set() 必须停止。
         raise halt
     if failure is not None:
         warnings.warn(failure, RuntimeWarning, stacklevel=3)
 
 
 def _park(embodiment: Embodiment) -> tuple[str | None, BaseException | None]:
-    """Call ``park`` if offered; return the failure as a message and any halt it raised."""
+    """调用 ``park``(若提供);把失败作为消息返回,并返回它抛出的中止信号。"""
     park = getattr(embodiment, "park", None)
     if not callable(park):
         return None, None
@@ -1534,12 +1514,12 @@ def _park(embodiment: Embodiment) -> tuple[str | None, BaseException | None]:
 
 
 def _should_fail(fail_on_error: bool | float, errors: int, trials: int) -> bool:
-    """Inspect-style ``fail_on_error`` evaluation for PolicyError-class failures.
+    """对 PolicyError 类失败做 Inspect 风格的 ``fail_on_error`` 判定。
 
-    ``trials`` is the number of trials the eval plans to run, not the number
-    completed so far: a proportion threshold is a share of the whole eval.
+    ``trials`` 是本次评测计划运行的 trial 数,而非迄今完成的数量:
+    比例阈值是占整个评测的份额。
     """
-    if not fail_on_error or errors == 0:  # covers False, 0, 0.0
+    if not fail_on_error or errors == 0:  # 涵盖 False、0、0.0
         return False
     if fail_on_error is True:
         return True
@@ -1549,7 +1529,7 @@ def _should_fail(fail_on_error: bool | float, errors: int, trials: int) -> bool:
 
 
 def _component_name(component: Policy | Embodiment) -> str:
-    """Return a component's declared name without masking an earlier failure."""
+    """返回组件声明的名称,且不掩盖更早发生的失败。"""
     try:
         return component.info.name
     except Exception:
@@ -1577,7 +1557,7 @@ def _error_log_for(
     policy_checkpoint: str | None = None,
     benchmark: Benchmark | None = None,
 ) -> EvalLog:
-    """Describe a task failure that occurred before or outside log production."""
+    """描述发生在日志产出之前或之外的一次 task 失败。"""
     now = _now_iso()
     return EvalLog(
         version=EvalLog.SCHEMA_VERSION,
@@ -1645,50 +1625,46 @@ def eval_set(
     policy_checkpoint: str | None = None,
     benchmark: Benchmark | None = None,
 ) -> tuple[bool, list[EvalLog]]:
-    """Run a set of tasks and return ``(success, logs)`` (mirrors Inspect AI).
+    """运行一组 task 并返回 ``(success, logs)``(对标 Inspect AI)。
 
-    ``success`` is ``True`` iff every returned log has ``status == "success"``.
-    A task that raises before or without producing a log contributes one
-    ``status="error"`` log carrying the exception text, and the remaining
-    tasks still run. A ``SafetyAbort`` or ``EmbodimentFault`` that escapes
-    ``eval()`` (raised outside a trial, including from the embodiment's
-    ``health``/``prepare_trial``/``home``/``park`` hooks) and
-    ``KeyboardInterrupt`` still propagate and stop the set. A halt inside a
-    trial ends that task with an error log and the set continues to the next
-    task.
-    ``CompatibilityError``, unknown policy or embodiment registry names, and
-    task-factory ``ConfigError`` are therefore reported once per affected
-    task. Only grading configuration errors raised before the task loop
-    propagate.
+    当且仅当每份返回的日志都是 ``status == "success"`` 时 ``success``
+    为 ``True``。在产出日志之前或未能产出日志就抛错的 task 会贡献
+    一份携带异常文本的 ``status="error"`` 日志,其余 task 照常运行。
+    从 ``eval()`` 逃出的 ``SafetyAbort`` 或 ``EmbodimentFault``(在 trial
+    之外抛出,包括来自 embodiment 的
+    ``health``/``prepare_trial``/``home``/``park`` hook)以及
+    ``KeyboardInterrupt`` 仍会传播并停止整个集合。trial 内部的中止
+    以一份错误日志结束该 task,集合继续下一个 task。因此
+    ``CompatibilityError``、未知的 policy 或 embodiment 注册表名称、
+    以及 task 工厂的 ``ConfigError`` 都按受影响的 task 各报告一次。
+    只有在 task 循环之前抛出的打分配置错误才会传播。
 
-    With a string embodiment, a non-safety exception from ``close()`` can
-    produce an error row even when that task's completed JSON log is already
-    on disk.
+    使用字符串 embodiment 时,即使该 task 的完整 JSON 日志已经落盘,
+    ``close()`` 抛出的非安全类异常仍可能产生一行错误记录。
 
-    ``store_actions`` and ``store_records`` follow ``eval()``'s default-on side-car contracts.
+    ``store_actions`` 和 ``store_records`` 遵循 ``eval()`` 默认开启的 side-car 约定。
 
-    ``grader``/``before_scoring`` follow ``eval()``'s contract (one pre-scoring
-    hook, not both). Sequential runs resolve the grader once and share it;
-    its optional ``preflight()`` runs before the first task and a rejection
-    propagates instead of becoming a per-task error log. Parallel runs
-    construct and preflight a grader per task before opening its components;
-    grading configuration errors also propagate and stop task admission.
+    ``grader``/``before_scoring`` 遵循 ``eval()`` 的约定(一个打分前
+    hook,不可都传)。顺序运行只解析一次 grader 并共享它;其可选的
+    ``preflight()`` 在首个 task 之前运行,拒绝会传播,而不会变成
+    某个 task 的错误日志。并行运行为每个 task 构造并预检一个 grader,
+    在打开其组件之前完成;打分配置错误同样会传播并停止派发 task。
 
-    Caller-supplied ``sinks`` are reused across the set's sequential runs. Each
-    sink must reset its per-run state in ``on_eval_start`` and tolerate one
-    complete lifecycle per task.
+    调用方提供的 ``sinks`` 会在集合的顺序运行之间复用。每个 sink 必须
+    在 ``on_eval_start`` 中重置其按运行保存的状态,并容忍每个 task
+    各经历一次完整生命周期。
 
-    ``max_workers > 1`` runs independent simulated tasks in threads. Tasks,
-    policy, embodiment and optional grader must be registered names whose
-    factories return fresh instances safe to run concurrently. Caller-owned
-    sinks, action_managers, guards and hooks are rejected. Each task owns its
-    resources and logs; returned logs retain input order. An escaping halt or
-    interrupt stops admission and waits for active tasks to finish and close.
-    Threads do not accelerate CPU-bound Python code or interrupt blocked calls.
+    ``max_workers > 1`` 在线程中运行相互独立的仿真 task。task、
+    policy、embodiment 和可选的 grader 必须是已注册的名称,其工厂
+    返回可安全并发运行的全新实例。调用方持有的 sink、action_manager、
+    guard 和 hook 会被拒绝。每个 task 拥有自己的资源与日志;返回的
+    日志保持输入顺序。逃出的中止或中断会停止派发,并等待活跃的
+    task 完成并关闭。线程不能加速 CPU 密集型的 Python 代码,也不能
+    中断阻塞中的调用。
 
-    Resumption of a partially-completed run (skipping already-finished scenes via
-    a stable run id) is reserved for a follow-up: ``retry_attempts`` is accepted
-    now so callers don't get retrofitted, but is not yet honored.
+    断点续跑(通过稳定的 run id 跳过已完成的 Scene)保留给后续版本:
+    现在接受 ``retry_attempts`` 是为了让调用方免于日后改造,但它
+    尚未生效。
     """
     from inspect_robots._parallel import (
         HaltPreservingExitStack,
@@ -1709,7 +1685,7 @@ def eval_set(
                 "parallel eval_set requires registered task, policy, embodiment "
                 "and grader names; live objects cannot be shared"
             )
-        # Guard specs are names, so each worker builds its own guards from them.
+        # guard 规格是名称,因此每个 worker 用它们各自构建自己的 guard。
         guard_specs_only = isinstance(guard, (list, tuple)) and all(
             isinstance(spec, str) for spec in guard
         )
@@ -1724,11 +1700,11 @@ def eval_set(
             )
         from inspect_robots.registry import registered, resolve
 
-        registered("task")  # Finish plugin discovery before workers access the registry.
+        registered("task")  # 在 worker 访问注册表之前完成插件发现。
 
         def run_task(task: Task | str) -> list[EvalLog]:
-            # Configuration rejection must escape the per-task error handler
-            # and occur before opening components, as in sequential eval_set.
+            # 配置拒绝必须逃出按 task 的错误处理器,并发生在打开组件
+            # 之前,与顺序版 eval_set 一致。
             _, task_grader = _grading_hook(grader, None)
             _preflight_grader(task_grader)
             try:
@@ -1786,8 +1762,8 @@ def eval_set(
     before_scoring, resolved_grader = _grading_hook(grader, before_scoring)
     if not task_list:
         raise ConfigError("eval_set() requires at least one task; got an empty sequence")
-    # Outside the per-task try below: a rejected preflight must stop the whole
-    # set, not become the first task's error log while later tasks run.
+    # 放在下方按 task 的 try 之外:被拒绝的 preflight 必须停止整个
+    # 集合,而不是变成首个 task 的错误日志、让后续 task 继续运行。
     _preflight_grader(resolved_grader)
     logs: list[EvalLog] = []
     for task in task_list:
@@ -1808,9 +1784,9 @@ def eval_set(
                     store_actions=store_actions,
                     store_records=store_records,
                     operator_input=operator_input,
-                    # Hand the grader itself down, not just its bound method:
-                    # each task builds its own EvalSpec and a bare callable
-                    # would leave every eval_set log with no grader recorded.
+                    # 传递 grader 本身而不只是它的绑定方法:每个 task 都会
+                    # 构建自己的 EvalSpec,裸可调用对象会让每份 eval_set
+                    # 日志都记录不到 grader。
                     grader=resolved_grader,
                     before_scoring=None if resolved_grader is not None else before_scoring,
                     environment_id=environment_id,

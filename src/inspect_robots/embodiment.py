@@ -1,19 +1,19 @@
-"""The Embodiment interface — Inspect Robots's second swappable input.
+"""Embodiment 接口: Inspect Robots 的第二个可替换输入。
 
-An [`Embodiment`][inspect_robots.embodiment.Embodiment] is the "body + world": a real robot or a
-simulator. It
-produces observations, executes actions, and owns the action/observation spaces,
-the native control rate, and reset/safety machinery.
+[`Embodiment`][inspect_robots.embodiment.Embodiment] 是"身体 + 世界": 真实机器人或
+仿真器。它
+产生观测、执行动作, 并拥有自己的动作/观测空间、
+原生控制频率以及 reset/安全机制。
 
-Designed around real-robot reality: ``reset`` may drive to a home pose and block
-on human confirmation; there is no guaranteed privileged success oracle.
-Simulators are a stricter special case that opt into extra ``capabilities``.
+设计面向真实机器人的现实: ``reset`` 可能会先移动到 home 位姿并阻塞等待
+人工确认; 不存在有保证的特权成功判据。
+仿真器是更严格的一种特例, 可以选择声明额外的 ``capabilities``。
 
-Per R1 (see the design doc): ``rollout()`` applies no wall-clock pacing of its
-own — ``step()`` is called as fast as the policy/action_manager/guard can
-produce actions. An embodiment that needs real-time cadence (e.g. matching a
-real robot's control period) paces itself inside ``step()``, and declares the
-``"self_paced"`` capability to document that it does.
+按照 R1 (见设计文档) : ``rollout()`` 自身不做任何墙钟节奏控制——
+``step()`` 会以 policy/action_manager/guard 产出动作的速度被调用。
+需要实时节奏的 embodiment (例如匹配真实机器人的控制周期) 应在
+``step()`` 内部自行控制节奏, 并声明 ``"self_paced"`` capability 来
+说明这一点。
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ from inspect_robots.types import Action, Observation, StepResult
 if TYPE_CHECKING:
     from inspect_robots.task import TaskEnvelope
 
-# Opt-in capability flags an embodiment may advertise.
+# embodiment 可声明的可选 capability 标志。
 Capability = str
 SEEDABLE: Capability = "seedable"
 RESETTABLE: Capability = "resettable"
@@ -42,20 +42,20 @@ SELF_PACED: Capability = "self_paced"
 
 @dataclass(frozen=True)
 class EmbodimentInfo:
-    """Static description of an embodiment for compatibility checking + logging.
+    """embodiment 的静态描述, 用于兼容性检查与日志记录。
 
-    ``docs`` contains free-form markdown operating notes for policies that can
-    read text, such as joint layout and positive directions, zero-pose
-    geometry, gripper polarity, frame conventions, and workspace hints. Keep
-    it concise because consumers inject it into system prompts verbatim.
-    ``None`` means no notes are offered; consumers must treat empty and
-    whitespace-only strings the same as absence.
+    ``docs`` 包含自由格式的 markdown 操作说明, 供能阅读文本的 policy
+    使用, 例如关节布局与正方向、零位姿几何、夹爪极性、坐标系约定
+    以及工作空间提示。应保持简洁, 因为消费方会将其原样注入
+    system prompt。``None`` 表示不提供说明; 消费方必须把空字符串和
+    纯空白字符串视为与缺失相同。
 
-    ``morphology`` names the physical platform and its control stack (for
-    example ``"yam-bimanual"``). Two embodiments that share a morphology must
-    offer different policy interfaces, such as joint targets and end-effector
-    targets on the same arms; the conformance kit checks this with
-    [`check_policy_interfaces`][inspect_robots.conformance.check_policy_interfaces].
+    ``morphology`` 指认物理平台及其控制栈 (例如
+    ``"yam-bimanual"``) 。共享同一 morphology 的两个 embodiment 必须
+    提供不同的 policy 接口, 例如在同一双臂上分别提供关节目标与
+    末端执行器目标; 符合性工具包通过
+    [`check_policy_interfaces`][inspect_robots.conformance.check_policy_interfaces]
+    检查这一点。
     """
 
     name: str
@@ -64,26 +64,26 @@ class EmbodimentInfo:
     control_hz: float | None = None
     is_simulated: bool = False
     capabilities: frozenset[Capability] = field(default_factory=frozenset)
-    # Setup-hook names and target kinds this embodiment can realize (for R7
-    # scene-realizability checks). Empty means "unconstrained" for the tracer.
+    # 该 embodiment 可实现的 setup hook 名称与目标种类 (用于 R7
+    # 场景可实现性检查) 。为空表示对 tracer 而言"不受约束"。
     supported_setups: frozenset[str] = field(default_factory=frozenset)
     supported_target_kinds: frozenset[str] = field(default_factory=frozenset)
     docs: str | None = None
-    # Environment provenance (e.g. simulator build ID, hardware rig ID).
+    # 环境来源信息 (例如仿真器构建 ID、硬件平台 ID) 。
     environment_id: str | None = None
-    # Scene/asset revision hash or tag.
+    # 场景/资产的修订哈希或标签。
     environment_revision: str | None = None
-    # The physical platform and control stack, shared by every embodiment that
-    # drives the same hardware through a different policy interface.
+    # 物理平台与控制栈; 凡是通过不同 policy 接口驱动同一硬件的
+    # embodiment 都共享同一个 morphology。
     morphology: str | None = None
 
 
 @dataclass(frozen=True)
 class HealthCheck:
-    """One named result in a [`HealthReport`][inspect_robots.embodiment.HealthReport].
+    """[`HealthReport`][inspect_robots.embodiment.HealthReport] 中的一条命名结果。
 
-    ``detail`` says what was measured or what is wrong, in words an operator
-    can act on (for example ``"no frame for 2.0 s"``).
+    ``detail`` 用操作者可以采取行动的措辞说明测量到了什么或出了什么
+    问题 (例如 ``"no frame for 2.0 s"``) 。
     """
 
     name: str
@@ -93,26 +93,26 @@ class HealthCheck:
 
 @dataclass(frozen=True)
 class HealthReport:
-    """What an embodiment's ``health()`` hook found. Healthy when every check passed.
+    """embodiment 的 ``health()`` hook 所发现的结果。所有检查都通过即为健康。
 
-    An empty report is healthy: an embodiment with nothing to check yet (for
-    example, hardware not connected before the first trial) reports no checks.
+    空报告视为健康: 还没有任何东西可检查的 embodiment (例如首次
+    trial 之前硬件尚未连接) 不报告任何检查项。
     """
 
     checks: tuple[HealthCheck, ...] = ()
 
     @property
     def ok(self) -> bool:
-        """True when no check failed."""
+        """当没有任何检查失败时为 True。"""
         return all(check.ok for check in self.checks)
 
     @property
     def failures(self) -> tuple[HealthCheck, ...]:
-        """The checks that failed, in report order."""
+        """失败的检查项, 按报告顺序排列。"""
         return tuple(check for check in self.checks if not check.ok)
 
     def summary(self) -> str:
-        """The failed checks as one line, ``name: detail; ...``, or ``"ok"``."""
+        """将失败的检查汇总为一行: ``name: detail; ...``, 或 ``"ok"``。"""
         if self.ok:
             return "ok"
         return "; ".join(
@@ -123,10 +123,10 @@ class HealthReport:
 
 @dataclass(frozen=True)
 class Readiness:
-    """An embodiment's answer to ``prepare_trial(scene)``.
+    """embodiment 对 ``prepare_trial(scene)`` 的回答。
 
-    ``ready=False`` stops the run before the trial starts; ``reason`` is
-    recorded as the run's error, so say what has to change.
+    ``ready=False`` 会在 trial 开始前终止本次运行; ``reason`` 会被
+    记录为该次运行的错误, 因此请说明需要改变什么。
     """
 
     ready: bool
@@ -135,133 +135,130 @@ class Readiness:
 
 @runtime_checkable
 class Embodiment(Protocol):
-    """The robot/simulator contract.
+    """机器人/仿真器契约。
 
-    Embodiments may additionally define an **optional** ``bind_task(envelope)``
-    hook (not part of this Protocol, so existing embodiments stay conformant):
-    after compatibility checking, ``eval()`` calls it with the task's resolved
-    [`TaskEnvelope`][inspect_robots.task.TaskEnvelope] before the
-    first reset, letting adapters learn the rollout horizon — e.g. an operator
-    countdown showing elapsed/total. A seconds-based task is converted to
-    integer steps using ``info.control_hz`` before the hook fires. The hook is
-    optional *input*, not a guarantee: it never fires on direct ``rollout()``
-    calls or on older cores, so adapters must keep a graceful fallback. It
-    fires once per ``eval()``, which can be several times over an embodiment's
-    lifetime; each call replaces the previous envelope. ``EmbodimentBase``
-    ships a no-op default.
+    embodiment 还可以额外定义一个**可选的** ``bind_task(envelope)``
+    hook (不属于本 Protocol, 因此既有 embodiment 仍保持合规) :
+    兼容性检查之后, ``eval()`` 会在首次 reset 之前用该任务已解析的
+    [`TaskEnvelope`][inspect_robots.task.TaskEnvelope] 调用它,
+    让适配器得知 rollout 的步数范围——例如显示 已用/总计 的操作员
+    倒计时。基于秒的任务在该 hook 触发前会用 ``info.control_hz``
+    换算成整数步数。该 hook 是可选的*输入*而非保证: 直接调用
+    ``rollout()`` 或在旧版本核心上它绝不会触发, 因此适配器必须保留
+    优雅降级路径。它在每次 ``eval()`` 中触发一次, 而在 embodiment 的
+    生命周期内可能有多次; 每次调用都会替换上一次的 envelope。
+    ``EmbodimentBase`` 提供了一个空操作 (no-op) 默认实现。
 
-    Embodiments may additionally offer an optional
-    ``connect_operator_session(session)`` hook. Accepting the session is a
-    stand-down promise for that run: the embodiment must never read stdin or
-    print its own status output after the call. The session provides
-    ``status(line)`` for an in-place status line, ``write_line(text)`` for
-    scrollback that safely repaints that status, and ``gate(prompt, hint=...)``
-    for blocking readiness confirmation. A gate flushes stale fd input first
-    and raises [`EmbodimentFault`][inspect_robots.errors.EmbodimentFault] when
-    stdin is unavailable, with remedies and the embodiment's optional hint.
-    The hook is optional input, not a guarantee. It never fires under
-    ``--no-prompt``, without a TTY, on Windows, from direct ``rollout()`` or
-    ``eval()`` calls, or on older cores. An embodiment must keep a graceful
-    fallback and a working end-of-episode path whenever the hook does not fire.
-    The hook stays outside this Protocol so older embodiments remain
-    conformant.
+    embodiment 还可以额外提供一个可选的
+    ``connect_operator_session(session)`` hook。接受该 session 即是对
+    本次运行作出的"让位"承诺: 调用之后 embodiment 绝不能再读取
+    stdin, 也不能再打印自己的状态输出。session 提供 ``status(line)``
+    用于原地刷新状态行, ``write_line(text)`` 用于输出滚动日志并安全
+    重绘该状态行, 以及 ``gate(prompt, hint=...)`` 用于阻塞式的就绪
+    确认。gate 会先冲刷陈旧的 fd 输入, 并在 stdin 不可用时抛出
+    [`EmbodimentFault`][inspect_robots.errors.EmbodimentFault], 附带
+    补救建议以及 embodiment 可选的提示信息。该 hook 是可选输入而非
+    保证: 在 ``--no-prompt`` 下、无 TTY 时、Windows 上、直接调用
+    ``rollout()`` 或 ``eval()`` 时、或在旧版本核心上, 它绝不会触发。
+    每当 hook 不触发时, embodiment 都必须保留优雅降级路径和可用的
+    episode 结束路径。该 hook 留在本 Protocol 之外, 以便旧版
+    embodiment 仍保持合规。
 
-    Embodiments may additionally offer an optional ``observe_parked()`` hook:
-    when a scored trial is about to be graded, ``eval()`` calls it so the
-    embodiment can move itself to its parked/rest pose and return one fresh
-    [`Observation`][inspect_robots.types.Observation] whose cameras see the
-    scene unobstructed; the vlm grader then judges those final frames instead
-    of the last step's. Returning ``None`` declines (right when parking would
-    alter the state being graded, e.g. a held object). Raising
-    [`SafetyAbort`][inspect_robots.errors.SafetyAbort] or
-    [`EmbodimentFault`][inspect_robots.errors.EmbodimentFault] halts the eval;
-    any other failure degrades to last-step frames with a ``RuntimeWarning``.
-    The hook is optional input, not a guarantee: it never fires on direct
-    ``rollout()`` calls, without a grading hook, or on older cores, and it
-    stays outside this Protocol so older embodiments remain conformant.
+    embodiment 还可以额外提供一个可选的 ``observe_parked()`` hook:
+    当一个计入成绩的 trial 即将被打分时, ``eval()`` 会调用它, 让
+    embodiment 把自己移动到停放/休息位姿, 并返回一条新鲜的
+    [`Observation`][inspect_robots.types.Observation], 其相机能无遮挡地
+    看到场景; 之后 vlm 评分器将依据这些最终帧而非最后一步的帧来
+    评判。返回 ``None`` 表示拒绝 (当停放会改变正被打分的状态时这是
+    正确的做法, 例如正持有物体时) 。抛出
+    [`SafetyAbort`][inspect_robots.errors.SafetyAbort] 或
+    [`EmbodimentFault`][inspect_robots.errors.EmbodimentFault] 会中止
+    评测; 其他任何失败都会降级为使用最后一步的帧并发出
+    ``RuntimeWarning``。该 hook 是可选输入而非保证: 直接调用
+    ``rollout()`` 时、没有评分 hook 时、或在旧版本核心上它绝不会
+    触发; 它留在本 Protocol 之外, 以便旧版 embodiment 仍保持合规。
 
-    The optional ``defer_operator_end()`` hook is superseded by
-    ``connect_operator_session`` but remains supported. An embodiment that
-    polls stdin for the end-of-episode keypress must stop doing so when called;
-    the framework console owns stdin for that run. Offering this legacy hook
-    is also how a real-hardware embodiment declares itself console-safe to
-    cores and adapters that have not adopted the session hook.
+    可选的 ``defer_operator_end()`` hook 已被
+    ``connect_operator_session`` 取代, 但仍受支持。轮询 stdin 等待
+    episode 结束按键的 embodiment 在被调用后必须停止这样做; 本次
+    运行中 stdin 由框架控制台接管。提供这个旧式 hook 同时也是真机
+    embodiment 向尚未采用 session hook 的核心与适配器声明自己
+    "控制台安全"的方式。
 
-    Embodiments may also define an **optional**
+    embodiment 还可以定义一个**可选的**
     ``contribute_guards(self, action_space: Box) -> GuardContribution``
-    hook, likewise omitted from this Protocol so existing implementations
-    remain runtime-conformant. The CLI calls it with the resolved action space
-    and appends its contribution after the generic clamp and delta limiter.
-    Direct ``rollout()`` and programmatic ``eval()`` callers compose their own
-    guards, so the hook is CLI input rather than a universal callback.
-    ``EmbodimentBase`` returns an empty contribution by default.
+    hook, 同样刻意排除在本 Protocol 之外, 以便既有实现保持运行时
+    合规。CLI 会用已解析的动作空间调用它, 并把它的贡献附加在通用
+    clamp 与 delta 限制器之后。直接调用 ``rollout()`` 以及编程式
+    ``eval()`` 的调用方会自行组合各自的 guard, 因此该 hook 是给 CLI
+    的输入, 而非通用回调。``EmbodimentBase`` 默认返回空贡献。
 
-    **Evaluation interface.** The paper gives an embodiment a policy interface
-    (its spaces, ``reset`` and ``step``) and an evaluation interface that the
-    harness drives between trials. The evaluation interface is four optional
-    hooks, outside this Protocol so existing embodiments stay conformant.
-    ``eval()`` calls whichever are present, in this order around each trial:
+    **评测接口。** 论文为 embodiment 定义了 policy 接口 (其空间、
+    ``reset`` 和 ``step``) 以及由 harness 在各次 trial 之间驱动的
+    评测接口。评测接口是四个可选 hook, 位于本 Protocol 之外, 以便
+    既有 embodiment 保持合规。``eval()`` 会调用其中存在的 hook,
+    在每次 trial 前后按如下顺序进行:
 
-    1. ``health() -> HealthReport``: is the platform fit to run? A failed
-       report, or an exception, stops the run before the trial with the
-       report's summary as the error. Nothing has moved yet.
-    2. ``prepare_trial(scene) -> Readiness``: can this scene run now? Not
-       ready stops the run the same way, with the stated reason.
-    3. ``home()``: move to the start pose. An embodiment whose ``reset()``
-       already homes need not offer it. An exception stops the run.
-    4. The trial itself: ``reset()``, then ``step()`` until it ends.
-    5. ``park()``: move to a safe rest pose, holding it, so the scene can be
-       reset by hand. Called after every trial whatever its outcome (after
-       scoring, so the grader sees the final state), except a cancelled one.
-       An exception after a clean trial stops the run; after a trial that
-       already halted the run it is reported as a ``RuntimeWarning``. Parking
-       must be safe to request after a fault, and may decline by returning
-       without moving.
+    1. ``health() -> HealthReport``: 平台是否适合运行? 报告失败或
+       抛出异常都会在 trial 开始前终止运行, 并以报告的摘要作为错误。
+       此时尚未发生任何运动。
+    2. ``prepare_trial(scene) -> Readiness``: 这个场景现在能运行吗?
+       未就绪会以同样方式终止运行, 并记录所给出的原因。
+    3. ``home()``: 移动到起始位姿。``reset()`` 本身已经会回位的
+       embodiment 无需提供它。抛出异常会终止运行。
+    4. trial 本体: 先 ``reset()``, 然后反复 ``step()`` 直到结束。
+    5. ``park()``: 移动到安全的休息位姿并保持, 以便人工重置场景。
+       无论 trial 结果如何 (评分之后调用, 这样评分器看到的是最终
+       状态) , 只要不是被取消的 trial, 每次结束后都会调用。干净
+       结束的 trial 之后抛出的异常会终止运行; 若 trial 本已中止了
+       运行, 则该异常作为 ``RuntimeWarning`` 上报。请求停放必须在
+       发生故障后也是安全的; embodiment 也可以通过直接返回而不移动
+       来拒绝。
 
-    ``park()`` must not release the hardware; ``close()`` still does that.
-    Direct ``rollout()`` calls never use these hooks.
+    ``park()`` 不得释放硬件; 释放硬件仍由 ``close()`` 负责。
+    直接调用 ``rollout()`` 时绝不使用这些 hook。
     """
 
     info: EmbodimentInfo
 
     def reset(self, scene: Scene, *, seed: int | None = None) -> Observation:
-        """Prepare a scene and return its initial observation, using ``seed`` if supported."""
+        """准备一个场景并返回其初始观测; 若支持则使用 ``seed``。"""
         ...
 
     def step(self, action: Action) -> StepResult:
-        """Issue one action. The rollout does not wait for the control period between
-        calls; declare ``"self_paced"`` if this embodiment paces itself to real time.
+        """下发一个动作。rollout 不会在两次调用之间等待控制周期;
+        若该 embodiment 自行按实时节奏运行, 请声明 ``"self_paced"``。
         """
         ...
 
     def close(self) -> None:
-        """Release hardware, simulator, or transport resources held by the adapter."""
+        """释放适配器持有的硬件、仿真器或传输层资源。"""
         ...
 
 
 class EmbodimentBase(ABC):
-    """Optional base class with a no-op ``close``; inherit for the convenience."""
+    """可选的基类, 提供空操作的 ``close``; 仅为方便而继承。"""
 
     info: EmbodimentInfo
 
     @abstractmethod
     def reset(self, scene: Scene, *, seed: int | None = None) -> Observation:
-        """Prepare a scene and return its initial observation, using ``seed`` if supported."""
+        """准备一个场景并返回其初始观测; 若支持则使用 ``seed``。"""
         ...
 
     @abstractmethod
     def step(self, action: Action) -> StepResult:
-        """Issue one action. The rollout does not wait for the control period between
-        calls; declare ``"self_paced"`` if this embodiment paces itself to real time.
+        """下发一个动作。rollout 不会在两次调用之间等待控制周期;
+        若该 embodiment 自行按实时节奏运行, 请声明 ``"self_paced"``。
         """
         ...
 
-    def bind_task(self, envelope: TaskEnvelope) -> None:  # noqa: B027 - no-op default
-        """Default: embodiments with nothing to display or pre-allocate ignore it."""
+    def bind_task(self, envelope: TaskEnvelope) -> None:  # noqa: B027 - 空操作默认实现
+        """默认: 没有内容要显示或预分配的 embodiment 会忽略它。"""
 
     def contribute_guards(self, action_space: Box) -> GuardContribution:
-        """Default: embodiments without specialized safety gates contribute nothing."""
+        """默认: 没有专门安全门控的 embodiment 不贡献任何内容。"""
         return GuardContribution()
 
-    def close(self) -> None:  # noqa: B027 - intentional no-op default
-        """Default: nothing to release."""
+    def close(self) -> None:  # noqa: B027 - 刻意的空操作默认实现
+        """默认: 没有任何资源需要释放。"""

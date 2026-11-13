@@ -1,11 +1,10 @@
-"""The rollout engine — the closed control loop at the heart of Inspect Robots.
+"""rollout 引擎: Inspect Robots 核心的闭环控制回路。
 
-One [`rollout`][inspect_robots.rollout.rollout] runs a single trial (one scene, one epoch): it
-drives the policy↔embodiment loop through the
-[`ActionManager`][inspect_robots.action_manager.ActionManager] (open-loop chunk execution)
-and the [`Guard`][inspect_robots.guard.Guard] safety gate, logging each step to the sinks,
-and returns an immutable
-[`Record`][inspect_robots.rollout.Record] that scorers consume.
+一次 [`rollout`][inspect_robots.rollout.rollout] 运行单个 trial(一个场景、一个 epoch):
+它通过 [`ActionManager`][inspect_robots.action_manager.ActionManager](开环 chunk 执行)
+和 [`Guard`][inspect_robots.guard.Guard] 安全门驱动 policy↔embodiment 回路,
+把每一步记录到各个 sink,
+并返回一个不可变的 [`Record`][inspect_robots.rollout.Record] 供 scorer 消费。
 """
 
 from __future__ import annotations
@@ -71,12 +70,11 @@ _OPERATOR_MSGS_KEY = "_rollout_operator_messages"
 
 
 def derive_seed(eval_seed: int | None, scene_seed: int | None, epoch: int) -> int:
-    """Deterministically combine eval/scene seeds and the epoch index (R2).
+    """确定性地组合 eval/scene 种子与 epoch 序号(R2)。
 
-    Distinct epochs of the same scene get distinct seeds so repeats actually vary
-    for stochastic policies, while a fixed ``(eval_seed, scene_seed, epoch)``
-    reproduces bitwise. ``None`` and ``0`` hash differently, so an unseeded
-    input does not silently alias ``seed=0``.
+    同一场景的不同 epoch 得到不同的种子, 使重复运行对随机性 policy 真正产生变化;
+    而固定的 ``(eval_seed, scene_seed, epoch)`` 可以逐位复现。``None`` 与 ``0``
+    的哈希不同, 因此未设种子的输入不会静默地混同为 ``seed=0``。
     """
     payload = f"{eval_seed}:{scene_seed}:{epoch}".encode()
     return zlib.crc32(payload) & 0xFFFFFFFF
@@ -84,12 +82,11 @@ def derive_seed(eval_seed: int | None, scene_seed: int | None, epoch: int) -> in
 
 @dataclass(frozen=True, eq=False)
 class StepRecord:
-    """One step of a recorded trajectory.
+    """已录制轨迹中的一步。
 
-    When a [`FrameStore`][inspect_robots.frames.FrameStore] is used, both
-    ``observation`` and ``result.observation`` have their images stripped.
-    ``image_refs`` and ``result_image_refs`` hold the corresponding on-disk
-    handles instead (R5).
+    当使用 [`FrameStore`][inspect_robots.frames.FrameStore] 时,
+    ``observation`` 和 ``result.observation`` 中的图像都会被剥离,
+    对应的磁盘句柄改由 ``image_refs`` 和 ``result_image_refs`` 保存(R5)。
     """
 
     t: int
@@ -102,14 +99,13 @@ class StepRecord:
 
 @dataclass(frozen=True, eq=False)
 class ChunkRecord:
-    """One action chunk exactly as the policy produced it, before any action manager or guard.
+    """policy 原样产出的一个动作 chunk, 未经任何 action manager 或 guard 处理。
 
-    ``t`` is the control step at which the policy was called. ``actions`` holds
-    one flattened array per action in the chunk, unvalidated, so a malformed
-    action that failed the trial is recorded as produced (empty for a terminal
-    chunk with no actions). ``latency_s`` is the policy's own reported inference
-    latency, if any; ``wall_s`` is the time ``act()`` took as measured by the
-    rollout, which includes any network round trip.
+    ``t`` 是调用 policy 的控制步。``actions`` 为 chunk 中每个动作保存一个
+    展平后的数组, 未做校验, 因此导致 trial 失败的畸形动作也按产出原样记录
+    (对不含动作的终止 chunk 则为空)。``latency_s`` 是 policy 自己上报的
+    推理延迟(如有); ``wall_s`` 是 rollout 测得的 ``act()`` 耗时,
+    包含网络往返时间。
     """
 
     t: int
@@ -120,11 +116,11 @@ class ChunkRecord:
 
 
 class _ChunkTap:
-    """Stand in for the policy inside an action manager, recording every chunk it returns.
+    """在 action manager 内部充当 policy 的替身, 记录它返回的每个 chunk。
 
-    Recording at the policy boundary, not in the action manager, keeps the
-    record complete for any action manager, including third-party ones that
-    call ``act()`` on their own schedule. Every other attribute is the policy's.
+    在 policy 边界(而非 action manager 内部)记录, 可以保证对任何
+    action manager 都有完整记录, 包括按自己节奏调用 ``act()`` 的第三方实现。
+    其余属性全部转发给 policy 本身。
     """
 
     def __init__(self, policy: Policy, chunks: list[ChunkRecord]) -> None:
@@ -142,8 +138,8 @@ class _ChunkTap:
         self._chunks.append(
             ChunkRecord(
                 t=self.t,
-                # Copied: a policy may reuse its output buffer across calls, and
-                # downstream stages may mutate it; the record keeps what was produced.
+                # 复制: policy 可能在多次调用间复用输出缓冲区,
+                # 下游环节也可能修改它; 记录要保留当时产出的内容。
                 actions=tuple(np.array(action.data, copy=True).ravel() for action in chunk.actions),
                 terminal=chunk.terminal,
                 latency_s=chunk.inference_latency_s,
@@ -155,12 +151,11 @@ class _ChunkTap:
 
 @dataclass
 class Record:
-    """The full record of one trial — the unit scorers consume.
+    """一次 trial 的完整记录, 即 scorer 消费的基本单元。
 
-    ``record_id`` identifies the trial across logs, annotations and analyses;
-    it is unique per trial, including across runs. ``chunks`` holds every
-    action chunk the policy produced, in order; ``steps`` holds the actions
-    actually executed after the action manager and guard.
+    ``record_id`` 在日志、标注与分析中标识该 trial; 每个 trial 唯一,
+    跨多次运行也唯一。``chunks`` 按顺序保存 policy 产出的每个动作 chunk;
+    ``steps`` 保存经过 action manager 和 guard 之后实际执行的动作。
     """
 
     scene_id: str
@@ -169,42 +164,42 @@ class Record:
     record_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     steps: list[StepRecord] = field(default_factory=list)
     chunks: list[ChunkRecord] = field(default_factory=list)
-    # In-memory only: EvalLog embeds SceneResult aggregates and never Record,
-    # so no asdict path reaches the numpy images and the log schema is untouched.
+    # 仅存在于内存: EvalLog 只内嵌 SceneResult 聚合结果, 从不内嵌 Record,
+    # 因此没有任何 asdict 路径会触及 numpy 图像, 日志 schema 不受影响。
     parked_observation: Observation | None = None
-    # In-memory only, likewise: the observation a trial that ended before its
-    # first step stopped on (an immediate refusal), so a grader still has frames.
+    # 同样仅存在于内存: trial 在第一步之前就结束时停下的那个观测
+    # (即立即拒绝的情况), 让 grader 仍有图像帧可用。
     unstepped_observation: Observation | None = None
     terminated: bool = False
     truncated: bool = False
     termination_reason: str | None = None
-    # The policy's stated reason when a terminal action ended the trial.
+    # 终止动作结束 trial 时, policy 给出的原因说明。
     termination_detail: str | None = None
-    status: str = "success"  # "success" (ran to completion) | "error" | "cancelled"
+    status: str = "success"  # "success"(完整跑完)| "error" | "cancelled"
     error: str | None = None
     inference_latencies: list[float] = field(default_factory=list)
-    # Human operator's success verdict, captured once during rollout (R6). Read
-    # by OperatorScorer; remains None for unattended/CI runs.
+    # 人类操作员的成功判定, 在 rollout 期间采集一次(R6)。由 OperatorScorer
+    # 读取; 无人值守/CI 运行时保持为 None。
     operator_judgement: str | None = None
-    # Qualitative context from the operator; read by nothing that scores.
+    # 来自操作员的定性补充说明; 不参与任何评分。
     operator_note: str | None = None
-    # Typed transcript of what happened during the trial.
+    # 带类型的 transcript, 记录 trial 期间发生的事件。
     events: list[Event] = field(default_factory=list)
-    # Extensible metadata for the trial (e.g. populated by policies).
+    # 可扩展的 trial 元数据(例如由 policy 填充)。
     metadata: dict[str, Any] = field(default_factory=dict)
-    # The policy's optional per-trial audit record (e.g. an LLM conversation),
-    # collected via the duck-typed transcript() hook and normalized to plain
-    # JSON types by _collect_transcript. None when the policy has no hook.
+    # policy 可选的逐 trial 审计记录(例如一段 LLM 对话),
+    # 通过鸭子类型的 transcript() 钩子收集, 并由 _collect_transcript
+    # 归一化为纯 JSON 类型。policy 没有该钩子时为 None。
     policy_transcript: Any = None
 
 
 def _declared_terminal(
     policy: Policy, terminal: Termination, record: Record, t: int
 ) -> Termination:
-    """Return ``terminal`` if the policy declared its kind; otherwise fail the trial."""
+    """若 policy 声明了该终止类别则返回 ``terminal``, 否则判 trial 失败。"""
     raw = getattr(policy.info, "terminal_actions", None)
-    # A malformed declaration (None, a non-iterable) declares nothing, so the
-    # trial fails as a PolicyError below instead of escaping the rollout.
+    # 畸形的声明(None、不可迭代对象)视为未声明任何类别,
+    # 于是 trial 在下方以 PolicyError 失败, 而不会逸出 rollout。
     try:
         declared = frozenset(raw) if raw is not None and not isinstance(raw, str) else frozenset()
     except TypeError:
@@ -225,12 +220,12 @@ def _declared_terminal(
 
 
 def _legacy_stop(action: Action) -> Termination | None:
-    """Read the pre-Termination stop request from ``action.meta``, if any."""
+    """从 ``action.meta`` 读取 Termination 出现之前的旧式停止请求(如有)。"""
     if not action.meta.get("request_stop"):
         return None
     detail = action.meta.get("stop_detail")
-    # Termination needs a non-blank kind; the legacy channel never validated
-    # stop_reason, so anything blank or non-string falls back to the default.
+    # Termination 需要非空的 kind; 旧式通道从不校验 stop_reason,
+    # 因此空白的或非字符串的值都回退到默认值。
     reason = action.meta.get("stop_reason")
     return Termination(
         kind=reason.strip() if isinstance(reason, str) and reason.strip() else "policy_stop",
@@ -239,7 +234,7 @@ def _legacy_stop(action: Action) -> Termination | None:
 
 
 def _end_by_policy(record: Record, terminal: Termination, t: int) -> None:
-    """Record that the policy's terminal action ended the trial at step ``t``."""
+    """记录 policy 的终止动作在第 ``t`` 步结束了本次 trial。"""
     record.truncated = True
     record.termination_reason = terminal.kind
     record.termination_detail = terminal.reason or None
@@ -247,7 +242,7 @@ def _end_by_policy(record: Record, terminal: Termination, t: int) -> None:
 
 
 def _collect_transcript(policy: object) -> Any:
-    """Normalize a policy's optional audit hook without affecting trial outcome."""
+    """归一化 policy 可选的审计钩子, 不影响 trial 结果。"""
     try:
         transcript = getattr(policy, "transcript", None)
         if not callable(transcript):
@@ -274,10 +269,10 @@ def _collect_transcript(policy: object) -> Any:
 
 
 def _record_failure(record: Record, exc: InspectRobotsError, t: int) -> InspectRobotsError:
-    """Mark ``record`` failed and attach it to ``exc`` (see ``InspectRobotsError.record``).
+    """将 ``record`` 标记为失败并挂到 ``exc`` 上(见 ``InspectRobotsError.record``)。
 
-    The partial record — steps walked and transcript events up to the failure —
-    is forensic data the orchestrator preserves in the eval log.
+    这份不完整记录(截至失败时已走过的步数和 transcript 事件)是取证数据,
+    由 orchestrator 保存在 eval 日志中。
     """
     message = str(exc)
     record.events.append(error_event(t, type(exc).__name__, message))
@@ -288,7 +283,7 @@ def _record_failure(record: Record, exc: InspectRobotsError, t: int) -> InspectR
 
 
 def _connection_failure(exc: Exception) -> bool:
-    """Return whether an exception chain contains a connection failure."""
+    """判断异常链中是否包含连接失败。"""
     current: BaseException | None = exc
     seen: set[int] = set()
     while current is not None and id(current) not in seen:
@@ -309,7 +304,7 @@ def _connection_failure(exc: Exception) -> bool:
 
 
 def _policy_error(policy: Policy, exc: Exception) -> PolicyError:
-    """Wrap a generic policy exception, appending a hint on connection failures."""
+    """包装通用的 policy 异常, 对连接失败追加提示信息。"""
     message = str(exc)
     if _connection_failure(exc):
         try:
@@ -317,9 +312,9 @@ def _policy_error(policy: Policy, exc: Exception) -> PolicyError:
             remedy = getattr(policy, "remedy", None)
             name = policy.info.name
             if url:
-                # "up and healthy", not "running": builtin ConnectionError
-                # matches also cover reset/broken-pipe, where the server
-                # answered and then dropped the connection.
+                # 用 "up and healthy" 而非 "running": 内建 ConnectionError 的
+                # 匹配也覆盖 reset/断管(broken-pipe)的情形,
+                # 即服务器应答过、随后又断开了连接。
                 message += (
                     f"\nhint: policy {name!r} could not hold a connection to its "
                     f"action server at {url} — is the server up and healthy? "
@@ -333,12 +328,12 @@ def _policy_error(policy: Policy, exc: Exception) -> PolicyError:
             if remedy:
                 message += f"\nhint: {remedy}"
         except Exception:
-            pass  # a raising server_url/remedy property must not mask the trial error
+            pass  # server_url/remedy 属性即使抛异常, 也不得掩盖 trial 本身的错误
     return PolicyError(message)
 
 
 def _non_finite_detail(data: object) -> str | None:
-    """Describe why action data is not finite, or return ``None`` when it is."""
+    """描述动作数据为何不是有限值; 若是有限值则返回 ``None``。"""
     try:
         array = np.asarray(data, dtype=np.float64)
     except (TypeError, ValueError, OverflowError) as exc:
@@ -351,12 +346,11 @@ def _non_finite_detail(data: object) -> str | None:
 
 
 def _meta_truthy(value: object) -> bool | None:
-    """Truthiness of a metadata value, or ``None`` when it is ambiguous.
+    """返回元数据值的真值性; 无法确定时返回 ``None``。
 
-    ``Action.meta`` accepts arbitrary values, and some of them — e.g.
-    multi-element NumPy arrays — have no scalar truth value: ``bool()`` raises
-    instead. Approval reporting must neither crash on such values nor claim
-    them as guard reasons, so ambiguous values are reported as ``None``.
+    ``Action.meta`` 接受任意值, 其中一些(例如多元素 NumPy 数组)没有
+    标量真值: 调用 ``bool()`` 会抛异常。审批上报既不能因这类值崩溃,
+    也不能把它们当作 guard 的理由, 因此无法确定的值一律上报为 ``None``。
     """
     try:
         return bool(value)
@@ -367,7 +361,7 @@ def _meta_truthy(value: object) -> bool | None:
 def _store_frames(
     frame_store: FrameStore | None, trial_id: str, t: int, obs: Observation
 ) -> tuple[Observation, Mapping[str, FrameRef] | None]:
-    """If a frame store is configured, stream images to disk and strip them."""
+    """若配置了 frame store, 则将图像写入磁盘并从观测中剥离。"""
     if frame_store is None or not obs.images:
         return obs, None
     refs = {cam: frame_store.put(trial_id, t, cam, image) for cam, image in obs.images.items()}
@@ -375,15 +369,15 @@ def _store_frames(
 
 
 def _end_operator_trial(operator_input: OperatorInput | None) -> None:
-    """Best-effort call the optional operator-input trial teardown hook."""
+    """尽力调用可选的 operator-input trial 收尾钩子。"""
     if operator_input is not None:
         try:
             end_trial = getattr(operator_input, "end_trial", None)
             if callable(end_trial):
                 end_trial()
         except Exception as exc:
-            # stacklevel=3 skips this helper so the warning points at rollout's
-            # caller, like the disable-site warnings issued from rollout() itself.
+            # stacklevel=3 跳过本辅助函数, 让警告指向 rollout 的调用方,
+            # 与 rollout() 内部直接发出的禁用警告保持一致。
             warnings.warn(
                 f"Operator console disabled for this trial after {type(exc).__name__}: {exc}",
                 RuntimeWarning,
@@ -406,29 +400,27 @@ def rollout(
     operator_input: OperatorInput | None = None,
     horizon_reason: str = "max_steps",
 ) -> Record:
-    """Run a single trial and return its record.
+    """运行单个 trial 并返回其记录。
 
-    Generic exceptions raised by the policy, or a non-finite action, are
-    reported as [`PolicyError`][inspect_robots.errors.PolicyError]; generic
-    exceptions raised by the embodiment are reported as
-    [`EmbodimentFault`][inspect_robots.errors.EmbodimentFault]; by the guard as
-    [`SafetyAbort`][inspect_robots.errors.SafetyAbort] (a guard that crashed cannot
-    vouch for safety), as is a non-finite action introduced by the guard.
-    Already-typed Inspect Robots errors (incl.
-    [`SafetyAbort`][inspect_robots.errors.SafetyAbort]) propagate unchanged, so the
-    eval orchestrator can apply the correct continue-vs-halt policy. Every error
-    raised from inside the trial carries the partial ``Record`` on
-    ``exc.record`` for the orchestrator to preserve.
+    policy 抛出的通用异常或非有限值动作, 记为
+    [`PolicyError`][inspect_robots.errors.PolicyError]; embodiment 抛出的通用
+    异常记为 [`EmbodimentFault`][inspect_robots.errors.EmbodimentFault];
+    guard 抛出的记为 [`SafetyAbort`][inspect_robots.errors.SafetyAbort]
+    (崩溃的 guard 无法为安全背书), guard 引入的非有限值动作同样如此。
+    已是 Inspect Robots 类型的错误(包括
+    [`SafetyAbort`][inspect_robots.errors.SafetyAbort])原样向上传播,
+    以便 eval orchestrator 应用正确的"继续还是中止"策略。trial 内部抛出的
+    每个错误都在 ``exc.record`` 上携带不完整的 ``Record``, 供 orchestrator
+    保存。
 
-    The loop applies no wall-clock pacing of its own: ``embodiment.step()`` is
-    called as fast as the policy/action_manager/guard can produce actions. An
-    embodiment that needs real-time cadence paces itself inside ``step()`` and
-    declares the ``"self_paced"`` capability to document that it does (see
-    [`Embodiment`][inspect_robots.embodiment.Embodiment]).
+    本循环不做任何墙钟节拍控制: ``embodiment.step()`` 以
+    policy/action_manager/guard 产出动作的最快速度被调用。需要实时节拍的
+    embodiment 在 ``step()`` 内部自行定速, 并声明 ``"self_paced"`` 能力以
+    表明这一点(见 [`Embodiment`][inspect_robots.embodiment.Embodiment])。
 
-    ``horizon_reason`` is the termination reason recorded when the step budget
-    runs out: ``"max_steps"``, or ``"max_seconds"`` for a task whose budget was
-    declared in seconds and resolved to ``max_steps`` at the embodiment's rate.
+    ``horizon_reason`` 是步数预算耗尽时记录的终止原因: ``"max_steps"``;
+    若任务的预算以秒声明、并按 embodiment 的速率折算为 ``max_steps``,
+    则为 ``"max_seconds"``。
     """
     if not isinstance(max_steps, int) or isinstance(max_steps, bool) or max_steps < 1:
         raise ValueError(f"max_steps must be an integer >= 1, got {max_steps!r}")
@@ -568,14 +560,14 @@ def rollout(
                         )
 
             if isinstance(action, Termination):
-                # A terminal chunk with no actions: end without stepping.
+                # 不含动作的终止 chunk: 直接结束, 不再执行一步。
                 _end_by_policy(record, _declared_terminal(policy, action, record, t), t)
                 if not record.steps:
                     record.unstepped_observation = obs
                 break
 
-            # A malformed action is the policy's fault; catching it here keeps it
-            # from surfacing inside the guard/embodiment as a halting fault.
+            # 畸形动作是 policy 的责任; 在这里捕获, 避免它进入 guard/embodiment
+            # 内部并以中止性故障的形式冒出。
             emitted_dim = int(np.asarray(action.data).size)
             if emitted_dim != expected_dim:
                 raise _record_failure(
@@ -597,10 +589,10 @@ def rollout(
                     t,
                 )
 
-            # The policy's terminal action, captured from the PRE-review action
-            # so a guard rewrite cannot erase the intent. The legacy channel,
-            # meta["request_stop"] (plan 0008 §3d), still ends the trial the same
-            # way; it is not checked against the declared terminal actions.
+            # policy 的终止动作, 从 guard 审查之前(PRE-review)的动作中捕获,
+            # 使 guard 改写无法抹去该意图。旧式通道 meta["request_stop"]
+            # (plan 0008 §3d)仍以同样方式结束 trial;
+            # 它不与已声明的终止动作核对。
             terminal = (
                 _declared_terminal(policy, action.terminal, record, t)
                 if action.terminal is not None
@@ -609,7 +601,7 @@ def rollout(
 
             store.pop(_GUARD_TRACE_KEY, None)
             try:
-                reviewed = guard.review(action, store)  # may raise SafetyAbort
+                reviewed = guard.review(action, store)  # 可能抛出 SafetyAbort
             except InspectRobotsError as exc:
                 _record_failure(record, exc, t)
                 raise
@@ -618,15 +610,13 @@ def rollout(
             trace = store.pop(_GUARD_TRACE_KEY, None)
             if reviewed is not action:
                 flags = [k for k in ("clamped", "delta_clamped") if reviewed.meta.get(k)]
-                # A third-party guard may record its reason under other meta
-                # keys (e.g. a collision guard's ``collision_detail``). Report
-                # the keys it *newly* sets to a truthy value relative to the
-                # action it reviewed. Guards forward the policy's meta
-                # verbatim, so policy-written keys stay out of the detail.
-                # Metadata values are arbitrary, so truthiness is only consulted
-                # when it is unambiguous: a value without a scalar truth value
-                # (e.g. a multi-element NumPy array) neither claims a reason nor
-                # crashes the rollout.
+                # 第三方 guard 可能把理由记录在其他 meta 键下(例如碰撞 guard 的
+                # ``collision_detail``)。这里上报的是相对于被审查动作*新增*为
+                # 真值的那些键。guard 会原样转发 policy 写入的 meta,
+                # 因此 policy 写的键不会进入 detail。
+                # 元数据值是任意的, 所以只在真值性明确时才使用它:
+                # 没有标量真值的值(例如多元素 NumPy 数组)既不被当作理由,
+                # 也不会让 rollout 崩溃。
                 flags += [
                     f"{k}={v}" if isinstance(v, str) else k
                     for k, v in reviewed.meta.items()
@@ -648,7 +638,7 @@ def rollout(
                 store.setdefault(_APPROVALS_KEY, []).append({"t": t, "detail": detail})
             action = reviewed
 
-            # Recheck because a guard may mutate the array in place or return a new action.
+            # 重新检查, 因为 guard 可能原地修改数组或返回一个新动作。
             reviewed_dim = int(np.asarray(action.data).size)
             if reviewed_dim != expected_dim:
                 raise _record_failure(
@@ -712,10 +702,10 @@ def rollout(
                 record.termination_reason = result.termination_reason or "truncated"
                 break
             if terminal is not None:
-                # Embodiment-reported termination above wins (ground truth);
-                # otherwise the policy's terminal action ends the trial as a
-                # truncation: scoring stays the scorer's job, done is not success.
-                # ``t`` already counts the executed step; the event names that step.
+                # 上方 embodiment 上报的终止优先(它是 ground truth);
+                # 否则 policy 的终止动作以截断(truncation)方式结束 trial:
+                # 评分始终是 scorer 的职责, 结束不等于成功。
+                # ``t`` 已包含刚执行的那一步; 事件以该步编号命名。
                 _end_by_policy(record, terminal, t - 1)
                 break
             obs = result.observation
@@ -731,10 +721,10 @@ def rollout(
         raise _CancelledTrial(record.error, record) from exc
     finally:
         _end_operator_trial(operator_input)
-        # Preserve measured latencies even when the trial ends in an error.
+        # 即使 trial 以错误结束, 也保留已测得的延迟数据。
         record.inference_latencies = [
             lat for lat, _ in store.get(_INFER_KEY, []) if lat is not None
         ]
-        if policy_reset_ok:  # pragma: no branch - false only while an exception unwinds
+        if policy_reset_ok:  # pragma: no branch - 仅在异常展开过程中才为 false
             record.policy_transcript = _collect_transcript(policy)
     return record

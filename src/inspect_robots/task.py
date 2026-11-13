@@ -1,8 +1,8 @@
-"""The Task — an embodiment-agnostic benchmark definition.
+"""Task —— 与 embodiment 无关的基准定义。
 
-Mirrors Inspect AI's ``Task = dataset + scorer + epochs/reducer``, adapted for
-robotics: the dataset is a sequence of [`Scene`][inspect_robots.scene.Scene] initial
-conditions and the rollout horizon (``max_steps``) lives here.
+对应 Inspect AI 的 ``Task = dataset + scorer + epochs/reducer``, 并为机器人
+场景做了适配: 数据集是一系列 [`Scene`][inspect_robots.scene.Scene] 初始条件,
+rollout 时域(``max_steps``)也在这里定义。
 """
 
 from __future__ import annotations
@@ -17,17 +17,17 @@ from inspect_robots.rubric import Rubric, check_unique, merge
 from inspect_robots.scene import Scene
 from inspect_robots.scorer import Scorer
 
-# How far, in ULPs, a seconds-times-hz product may sit from an integer and still
-# count as that integer when resolving a step budget.
+# 以 ULP 为单位衡量: seconds 乘以 hz 的乘积允许偏离整数多远, 在解析步数预算时
+# 仍可被算作该整数。
 _STEP_ROUNDING_ULPS = 16
 
 
 @dataclass(frozen=True)
 class Epochs:
-    """Repeat count plus the reducer used to combine per-epoch scores.
+    """重复次数, 外加用于合并各 epoch 分数的 reducer。
 
-    Mirrors Inspect's ``Epochs(count, reducer)``; reducer is a registered name
-    (default ``"mean"``).
+    对应 Inspect 的 ``Epochs(count, reducer)``; reducer 是一个已注册的名称
+    (默认 ``"mean"``)。
     """
 
     count: int = 1
@@ -40,15 +40,13 @@ class Epochs:
 
 @dataclass(frozen=True)
 class TaskEnvelope:
-    """Identity and rollout limits of a task, safe to hand to adapters.
+    """任务的标识与 rollout 限制, 可安全地交给适配器。
 
-    This is what ``eval()`` passes to an embodiment's optional
-    ``bind_task(envelope)`` hook: enough for the adapter to display or
-    pre-allocate for the run (e.g. an operator countdown against
-    ``max_steps``), and nothing that would let it second-guess scoring or the
-    dataset. Deliberately carries no control rate — the rollout enforces no
-    wall-clock rate of its own (R1, revised); a self-paced embodiment owns its
-    own cadence.
+    这就是 ``eval()`` 传给 embodiment 的可选 ``bind_task(envelope)`` 钩子的
+    内容: 足够适配器为本次运行做展示或预分配(例如基于 ``max_steps`` 的
+    操作员倒计时), 又不包含任何能让它揣测评分或数据集的信息。刻意不携带
+    控制频率: rollout 自身不强制任何墙钟速率(R1, 修订版); 自定步调的
+    embodiment 拥有自己的节奏。
     """
 
     name: str
@@ -67,17 +65,17 @@ class TaskEnvelope:
 
 @dataclass
 class Task:
-    """A task: scenes, rubrics, a time budget and a number of trials, independent of any embodiment.
+    """一个任务: 场景、rubric、时间预算和试验次数, 与任何 embodiment 无关。
 
-    Declare what each trial is measured against with ``rubrics`` (see
-    [`Rubric`][inspect_robots.rubric.Rubric]), or pass ``scorer`` as shorthand
-    for one rubric per scorer, named after the scorer. ``scorer`` accepts scorer
-    objects or **registry names** (e.g. ``scorer="success_at_end"``), or a
-    sequence mixing both. Declare exactly one of the two.
+    用 ``rubrics`` 声明每次试验按什么来衡量(参见
+    [`Rubric`][inspect_robots.rubric.Rubric]), 或者用 ``scorer`` 作为简写,
+    表示每个 scorer 对应一个以其命名的 rubric。``scorer`` 接受 scorer 对象
+    或**注册名**(如 ``scorer="success_at_end"``), 或两者混合的序列。
+    两者必须且只能声明其一。
 
-    Declare exactly one rollout horizon. ``max_steps`` is already resolved;
-    ``max_seconds`` is keyword-only and is resolved against the paired
-    embodiment's positive finite ``control_hz`` by ``eval()``.
+    rollout 时域也必须且只能声明一个。``max_steps`` 是已经解析好的;
+    ``max_seconds`` 仅限关键字传参, 由 ``eval()`` 依据所配对 embodiment
+    的正的有限 ``control_hz`` 来解析。
     """
 
     name: str
@@ -115,42 +113,42 @@ class Task:
             raise ConfigError(
                 f"Task {self.name!r}: max_seconds must be finite and > 0, got {self.max_seconds!r}"
             )
-        # Scene ids become per-trial identity downstream (the rollout builds
-        # "{scene.id}-e{epoch}", which FrameStore turns into a filename), so a
-        # duplicate would silently overwrite another trial's frames.
+        # Scene id 在下游会成为每次试验的标识(rollout 会构造
+        # "{scene.id}-e{epoch}", FrameStore 再把它变成文件名), 所以重复 id
+        # 会悄无声息地覆盖另一次试验的帧。
         seen: set[str] = set()
         for scene in self.scenes:
             if scene.id in seen:
                 raise ConfigError(f"Task {self.name!r}: duplicate scene id {scene.id!r}")
             seen.add(scene.id)
-        _ = self.epoch_spec  # validates an int epochs count via Epochs
+        _ = self.epoch_spec  # 通过 Epochs 校验整数形式的 epochs 数量
         _ = self.scorers
 
     @property
     def task_rubrics(self) -> tuple[Rubric, ...]:
-        """The rubrics that apply to every scene, in declared order.
+        """适用于每个场景的 rubric, 按声明顺序排列。
 
-        With the ``scorer`` shorthand, one rubric per scorer, named after it, so
-        results keep the scorer's name as their key.
+        使用 ``scorer`` 简写时, 每个 scorer 对应一个以其命名的 rubric, 因此
+        结果仍以 scorer 的名字作为键。
         """
         if self.rubrics:
             return tuple(self.rubrics)
         return tuple(Rubric(name=s.name, scorer=s) for s in self._shorthand_scorers())
 
     def rubrics_for(self, scene: Scene) -> tuple[Rubric, ...]:
-        """A scene's effective rubrics: the task's, with the scene's own replacing or adding."""
+        """某个场景实际生效的 rubric: 任务的 rubric, 再加上场景自身的替换或新增。"""
         return merge(self.task_rubrics, scene.rubrics)
 
     @property
     def scorers(self) -> list[Scorer]:
-        """The task-level rubrics' scorers, resolved, in declared order."""
+        """任务级 rubric 的 scorer, 已解析, 按声明顺序排列。"""
         return [rubric.resolve_scorer() for rubric in self.task_rubrics]
 
     def _shorthand_scorers(self) -> list[Scorer]:
-        """Resolve the ``scorer`` shorthand's registry names, preserving order."""
-        assert self.scorer is not None  # only called when no rubrics are declared
-        # A str IS a Sequence: treat it as a single registry name, never as a
-        # sequence of one-character "scorers".
+        """解析 ``scorer`` 简写中的注册名, 保持原有顺序。"""
+        assert self.scorer is not None  # 仅在未声明 rubrics 时才会被调用
+        # str 本身也是 Sequence: 要把它当作单个注册名处理, 绝不能当作一串
+        # 单字符 "scorer"。
         if isinstance(self.scorer, str) or not isinstance(self.scorer, Sequence):
             raw: list[Scorer | str] = [self.scorer]
         else:
@@ -172,24 +170,23 @@ class Task:
 
     @property
     def epoch_spec(self) -> Epochs:
-        """Normalize an integer epoch count to an ``Epochs`` specification."""
+        """把整数形式的 epoch 数量规范化为一个 ``Epochs`` 规格。"""
         return self.epochs if isinstance(self.epochs, Epochs) else Epochs(count=self.epochs)
 
     @property
     def envelope(self) -> TaskEnvelope:
-        """Return the already-resolved adapter view of a step-based task.
+        """返回基于步数的任务在适配器侧的已解析视图。
 
-        Seconds-based tasks require an embodiment rate and must use
-        [`resolve_envelope`][inspect_robots.task.Task.resolve_envelope].
+        基于秒数的任务需要 embodiment 的频率, 必须使用
+        [`resolve_envelope`][inspect_robots.task.Task.resolve_envelope]。
         """
         return self.resolve_envelope(None)
 
     def resolve_envelope(self, control_hz: float | None) -> TaskEnvelope:
-        """Resolve the adapter-safe task view against an embodiment rate.
+        """依据 embodiment 的频率, 解析出适配器可安全使用的任务视图。
 
-        Compatibility checking normally rejects an invalid rate before this
-        method is called. The validation here is a defensive public-API guard
-        for callers resolving envelopes directly.
+        兼容性检查通常会在调用本方法之前就拒绝非法频率。这里的校验是一道
+        防御性的公共 API 护栏, 面向直接解析 envelope 的调用方。
         """
         if self.max_steps is not None:
             return TaskEnvelope(name=self.name, max_steps=self.max_steps)
@@ -205,23 +202,23 @@ class Task:
                 f"that is finite and > 0, got {control_hz!r}"
             )
 
-        assert self.max_seconds is not None  # exactly-one invariant from __post_init__
+        assert self.max_seconds is not None  # __post_init__ 保证的二选一不变量
         raw_steps = self.max_seconds * control_hz
         if not math.isfinite(raw_steps):
             raise ConfigError(
                 f"Task {self.name!r}: max_seconds={self.max_seconds!r} at "
                 f"control_hz={control_hz!r} does not yield a finite step budget"
             )
-        # A product within a few ULPs of an integer is that integer: 1.1 * 50.0
-        # is 55.00000000000001, which a bare ceil() turned into a 56th step.
-        # The tolerance is in ULPs of the product, so it absorbs rounding
-        # residue from literal or computed inputs (1.1 + 2.2, 1 / 0.06) but
-        # never a fractional step the float can actually represent.
+        # 与整数相差几个 ULP 以内的乘积就视为该整数: 1.1 * 50.0 得到
+        # 55.00000000000001, 裸用 ceil() 会把它变成第 56 步。
+        # 容差以乘积的 ULP 计, 因此能吸收字面量或计算输入(1.1 + 2.2、
+        # 1 / 0.06)带来的舍入残差, 却绝不会吞掉一个浮点数真正能表示的
+        # 小数步。
         nearest = round(raw_steps)
         if abs(raw_steps - nearest) <= _STEP_ROUNDING_ULPS * math.ulp(nearest):
             steps = nearest
         else:
             steps = math.ceil(raw_steps)
-        # Both factors are positive, so the ceiling is at least one step even
-        # where their binary-float product would underflow to 0.0.
+        # 两个因子都是正数, 所以即便它们的二进制浮点乘积会下溢到 0.0,
+        # 向上取整后也至少有一步。
         return TaskEnvelope(name=self.name, max_steps=max(1, steps))

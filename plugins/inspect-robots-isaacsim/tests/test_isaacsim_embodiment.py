@@ -163,6 +163,7 @@ class _FakeIsaacEnv:
                 "eef_pos": np.zeros((1, 3), dtype=np.float32),
                 "eef_quat": np.zeros((1, 4), dtype=np.float32),
                 "gripper": np.zeros((1, 1), dtype=np.float32),
+                "cube_positions": np.zeros((1, 9), dtype=np.float32),
             }
         }
 
@@ -206,6 +207,8 @@ def test_step_translation_against_fake_env() -> None:
     assert set(result.observation.images) == {"base_rgb"}
     assert result.observation.images["base_rgb"].dtype == np.uint8
     assert {"joint_pos", "eef_pos", "gripper"} <= set(result.observation.state)
+    # joint_pos carries the gripper as its final dim: 7 arm + 1 gripper = 8.
+    assert result.observation.state["joint_pos"].shape == (8,)
     assert result.terminated is False
     assert result.info["success"] is False
 
@@ -370,6 +373,29 @@ def test_read_success_and_warnings(caplog: pytest.LogCaptureFixture) -> None:
         assert len(caplog.records) == 1  # No new warning
 
 
+def test_read_success_from_nested_log() -> None:
+    """Isaac Lab nests episode stats under info["log"]; the adapter must find them there."""
+    emb = IsaacSimEmbodiment(success_info_key="Episode_Termination/success")
+    assert emb._read_success({"log": {"Episode_Termination/success": 1.0}}, False) is True
+    assert emb._read_success({"log": {"Episode_Termination/success": 0.0}}, False) is False
+    # A top-level key still wins over a log entry.
+    assert emb._read_success({"Episode_Termination/success": 1.0, "log": {}}, False) is True
+
+
+def test_gripper_fraction_normalizes_finger_reading() -> None:
+    from inspect_robots_isaacsim.embodiment import _gripper_fraction
+
+    # A single value is treated as already normalized and passed through.
+    np.testing.assert_array_equal(_gripper_fraction(np.array([0.5], dtype=np.float32)), [0.5])
+    # Two fingers [finger1, -finger2] at the open width (0.04) -> fraction 1.0.
+    np.testing.assert_allclose(_gripper_fraction(np.array([0.04, -0.04], dtype=np.float32)), [1.0])
+    # Closed -> fraction 0.0.
+    np.testing.assert_allclose(_gripper_fraction(np.array([0.0, 0.0], dtype=np.float32)), [0.0])
+    # A batched (1, 2) reading drops the num_envs axis.
+    batched = np.array([[0.04, -0.04]], dtype=np.float32)
+    np.testing.assert_allclose(_gripper_fraction(batched), [1.0])
+
+
 def test_to_image_logic() -> None:
     from inspect_robots_isaacsim.embodiment import _to_image
 
@@ -457,7 +483,11 @@ def _install_fake_isaac_lab_modules(
 def test_ensure_env_wires_cfg_correctly_when_headless(monkeypatch: pytest.MonkeyPatch) -> None:
     calls, fake_cfg = _install_fake_isaac_lab_modules(monkeypatch)
     emb = IsaacSimEmbodiment(
-        task_id="Isaac-Lift-Cube-Franka-v0", device="cuda:0", headless=True, obs_group="policy"
+        task_id="Isaac-Lift-Cube-Franka-v0",
+        device="cuda:0",
+        headless=True,
+        obs_group="policy",
+        cameras=(),  # no cameras: keep this test focused on cfg wiring, not camera injection
     )
     monkeypatch.setattr(emb, "_ensure_app", lambda: None)
 
@@ -476,10 +506,245 @@ def test_ensure_env_skips_debug_vis_disable_when_not_headless(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls, _fake_cfg = _install_fake_isaac_lab_modules(monkeypatch)
-    emb = IsaacSimEmbodiment(headless=False)
+    emb = IsaacSimEmbodiment(headless=False, cameras=())
     monkeypatch.setattr(emb, "_ensure_app", lambda: None)
 
     emb._ensure_env()
 
     assert calls["debug_vis_at_make"] is True  # untouched: headless=False skips the disable
     assert calls["concatenate_terms_at_make"] is False  # still requested either way
+
+
+def test_inject_camera_skips_when_task_has_cameras() -> None:
+    emb = IsaacSimEmbodiment()
+
+    class _Cfg:
+        image_obs_list = ("table_cam",)
+
+    emb._inject_camera(_Cfg())  # no-op: task already renders cameras
+
+
+def test_inject_camera_skips_when_no_cameras_declared() -> None:
+    emb = IsaacSimEmbodiment(cameras=())
+
+    class _Cfg:
+        pass
+
+    emb._inject_camera(_Cfg())  # no-op: adapter declares no camera streams
+
+
+def test_inject_camera_wires_camera_into_cfg(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import types
+
+    recorded: dict[str, Any] = {}
+
+    def fake_camera_cfg(**kwargs: Any) -> object:
+        recorded["camera_cfg"] = kwargs
+        return object()
+
+    def fake_offset_cfg(**kwargs: Any) -> object:
+        recorded["offset"] = kwargs
+        return object()
+
+    fake_camera_cfg.OffsetCfg = fake_offset_cfg  # type: ignore[attr-defined]
+
+    def fake_pinhole(**kwargs: Any) -> object:
+        recorded["pinhole"] = kwargs
+        return object()
+
+    def fake_obs_term(**kwargs: Any) -> object:
+        recorded["obs_term"] = kwargs
+        return object()
+
+    def fake_scene_entity_cfg(name: str) -> object:
+        return ("scene_entity", name)
+
+    def fake_image_fn(*args: Any, **kwargs: Any) -> object:
+        return ("image_fn", args, kwargs)
+
+    sim = types.ModuleType("isaaclab.sim")
+    sim.PinholeCameraCfg = fake_pinhole  # type: ignore[attr-defined]
+    sensors = types.ModuleType("isaaclab.sensors")
+    sensors.CameraCfg = fake_camera_cfg  # type: ignore[attr-defined]
+    managers = types.ModuleType("isaaclab.managers")
+    managers.ObservationTermCfg = fake_obs_term  # type: ignore[attr-defined]
+    managers.SceneEntityCfg = fake_scene_entity_cfg  # type: ignore[attr-defined]
+    obs = types.ModuleType("isaaclab.envs.mdp.observations")
+    obs.image = fake_image_fn  # type: ignore[attr-defined]
+    mdp = types.ModuleType("isaaclab.envs.mdp")
+    mdp.observations = obs  # type: ignore[attr-defined]
+    envs = types.ModuleType("isaaclab.envs")
+    envs.mdp = mdp  # type: ignore[attr-defined]
+    isaaclab = types.ModuleType("isaaclab")
+    isaaclab.envs = envs  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "isaaclab", isaaclab)
+    monkeypatch.setitem(sys.modules, "isaaclab.sim", sim)
+    monkeypatch.setitem(sys.modules, "isaaclab.sensors", sensors)
+    monkeypatch.setitem(sys.modules, "isaaclab.managers", managers)
+    monkeypatch.setitem(sys.modules, "isaaclab.envs", envs)
+    monkeypatch.setitem(sys.modules, "isaaclab.envs.mdp", mdp)
+    monkeypatch.setitem(sys.modules, "isaaclab.envs.mdp.observations", obs)
+
+    emb = IsaacSimEmbodiment()
+    cfg = types.SimpleNamespace()
+    cfg.scene = types.SimpleNamespace()
+    cfg.observations = types.SimpleNamespace(policy=types.SimpleNamespace())
+    cfg.num_rerenders_on_reset = 0
+
+    emb._inject_camera(cfg)
+
+    assert "base_rgb" in vars(cfg.scene)
+    assert "base_rgb" in vars(cfg.observations.policy)
+    assert cfg.num_rerenders_on_reset == 3
+    assert recorded["camera_cfg"]["height"] == 224
+    assert recorded["camera_cfg"]["width"] == 224
+    assert recorded["obs_term"]["func"] is fake_image_fn
+
+
+# --------------------------------------------------------------------------- #
+# eef_abs mode: absolute Cartesian control via Isaac's differential-IK tasks
+# --------------------------------------------------------------------------- #
+_EEF_SEM = ActionSemantics(
+    control_mode="eef_abs_pose",
+    rotation_repr="none",
+    gripper="binary",
+    frame="base",
+    dim_labels=("x", "y", "z", "yaw", "gripper"),
+    max_step=(0.003, 0.003, 0.002, 0.05, 0.0125),
+)
+
+
+def test_info_describes_franka_eef_abs() -> None:
+    emb = IsaacSimEmbodiment(action_mode="eef_abs")
+    space = emb.info.action_space
+    assert space.dim == 5  # x, y, z + grasp yaw + binary gripper
+    sem = space.semantics
+    assert sem is not None
+    assert sem.control_mode == "eef_abs_pose"
+    assert sem.rotation_repr == "none"
+    assert sem.gripper == "binary"
+    assert sem.dim_labels == ("x", "y", "z", "yaw", "gripper")
+    low = space.low
+    high = space.high
+    assert low is not None and high is not None
+    assert np.allclose(low, [0.15, -0.45, 0.0, -np.pi / 2, 0.0])
+    assert np.allclose(high, [0.75, 0.45, 0.6, np.pi / 2, 1.0])
+    # One shape-matching reference field for the move_to tool plus the raw
+    # finger pair; no eef_quat (a second (4,) field would be ambiguous) and no
+    # privileged cube positions (a vision policy must not see ground truth).
+    state = emb.info.observation_space.state
+    assert state is not None
+    fields = {field.key: field.shape for field in state.fields}
+    assert fields == {"eef": (5,), "gripper": (1,)}
+
+
+def test_rejects_unknown_action_mode() -> None:
+    with pytest.raises(ValueError, match="action_mode"):
+        IsaacSimEmbodiment(action_mode="joint_vel")
+
+
+def test_compatible_with_eef_policy() -> None:
+    class _EefPolicy:
+        def __init__(self) -> None:
+            self.info = PolicyInfo(
+                name="eef-stub",
+                action_space=Box(shape=(5,), semantics=_EEF_SEM),
+                observation_space=ObservationSpace(state_keys=frozenset({"eef"})),
+            )
+            self.config = PolicyConfig(action_horizon=1)
+
+        def reset(self, scene: Scene) -> None: ...
+
+        def act(self, observation: Observation) -> ActionChunk:  # pragma: no cover
+            from inspect_robots import Action
+
+            return ActionChunk(actions=[Action(data=np.zeros(5))])
+
+    report = check_compatibility(_EefPolicy(), IsaacSimEmbodiment(action_mode="eef_abs"))
+    assert report.ok, report.errors
+
+
+class _RecordingFakeIsaacEnv(_FakeIsaacEnv):
+    """Fake env that records the action vectors the adapter hands to Isaac."""
+
+    def __init__(self, action_dim: int) -> None:
+        super().__init__(action_dim)
+        self.seen: list[np.ndarray] = []
+
+    def step(self, action: Any) -> tuple[Any, Any, Any, Any, dict[str, Any]]:
+        self.seen.append(np.asarray(action).reshape(-1))
+        return super().step(action)
+
+
+def _inject_recording_fake(emb: IsaacSimEmbodiment) -> _RecordingFakeIsaacEnv:
+    fake = _RecordingFakeIsaacEnv(emb.info.action_space.dim)
+    emb._env = fake
+    emb._torch = _FakeTorch()
+    return fake
+
+
+def test_step_expands_eef_action_and_maps_gripper() -> None:
+    from inspect_robots import Action
+
+    emb = IsaacSimEmbodiment(action_mode="eef_abs")
+    fake = _inject_recording_fake(emb)
+    emb.reset(Scene(id="s", instruction="grasp"))
+    result = emb.step(Action(data=np.array([0.4, 0.05, 0.15, 0.0, 0.3], dtype=np.float32)))
+    assert len(fake.seen) == 1
+    sent = fake.seen[0]
+    assert sent.shape == (8,)
+    # Reset fixes the top-down grasp quat (1,0,0,0) (x,y,z,w): 180 deg about x
+    # maps hand +z -> world -z, so the hand-offset compensation ADDS 0.1034 to
+    # the commanded z (hand sits above the observed ee point). yaw=0 keeps it.
+    assert np.allclose(sent[:3], [0.4, 0.05, 0.15 + 0.1034], atol=1e-6)
+    assert np.allclose(sent[3:7], [1.0, 0.0, 0.0, 0.0])  # top-down (x,y,z,w)
+    assert sent[7] == -1.0  # fraction 0.3 <= close threshold: binary close
+    assert result.observation.state["eef"].shape == (5,)
+    assert {"eef", "gripper"} <= set(result.observation.state)
+    # Privileged cube centroids must not leak into the policy observation.
+    assert "cube_positions" not in result.observation.state
+
+
+def test_expand_eef_action_rotates_hand_offset() -> None:
+    from inspect_robots_isaacsim.embodiment import (
+        _EEF_TOP_DOWN_QUAT_XYZW,
+        _quat_mul_xyzw,
+        _quat_yaw_xyzw,
+        _yaw_quat_xyzw,
+    )
+
+    emb = IsaacSimEmbodiment(action_mode="eef_abs")
+    # No reset: the base orientation falls back to the canonical top-down pose,
+    # whose 180 deg about x maps z -> -z, so the compensation ADDS 0.1034.
+    expanded = emb._expand_eef_action(np.array([0.5, 0.0, 0.2, 0.0, 0.9]))
+    assert np.allclose(expanded[:3], [0.5, 0.0, 0.2 + 0.1034], atol=1e-6)
+    assert np.allclose(expanded[3:7], [1.0, 0.0, 0.0, 0.0])
+    # The gripper fraction passes through here; step() maps it to the binary
+    # close/open command.
+    assert np.isclose(float(expanded[7]), 0.9)
+    # A commanded yaw rotates the jaws about world +z on top of the top-down
+    # pose; Rz leaves the z offset unchanged, so the compensation stays +0.1034.
+    yaw = np.pi / 2
+    expanded = emb._expand_eef_action(np.array([0.5, 0.0, 0.2, yaw, 0.9]))
+    assert np.allclose(expanded[:3], [0.5, 0.0, 0.2 + 0.1034], atol=1e-6)
+    # Rz(90)@R_topdown is a 180 deg rotation about (1,1,0)/sqrt2 -> quat (s,s,0,0).
+    s = np.sqrt(0.5)
+    assert np.allclose(expanded[3:7], [s, s, 0.0, 0.0], atol=1e-6)
+    # The readback yaw convention round-trips the commanded yaw.
+    for angle in (-1.0, 0.0, 0.7):
+        quat = _quat_mul_xyzw(_yaw_quat_xyzw(angle), _EEF_TOP_DOWN_QUAT_XYZW)
+        assert np.isclose(_quat_yaw_xyzw(quat), angle, atol=1e-9)
+
+
+def test_capture_fixed_orientation_is_top_down() -> None:
+    emb = IsaacSimEmbodiment(action_mode="eef_abs")
+    # The grasp orientation is a canonical top-down pose, independent of the
+    # (tilted) reset orientation, so low reaches stay well-conditioned.
+    emb._capture_fixed_orientation(object())
+    quat = emb._fixed_quat
+    assert quat is not None and np.allclose(quat, [1.0, 0.0, 0.0, 0.0])
+    emb._capture_fixed_orientation({"eef_quat": np.array([[0.0, 2.0, 0.0, 0.0]])})
+    quat = emb._fixed_quat
+    assert quat is not None and np.allclose(quat, [1.0, 0.0, 0.0, 0.0])
