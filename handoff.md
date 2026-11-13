@@ -587,3 +587,25 @@ cd /media/li/1/inspect_robots/inspect-robots && source .env
   所有“800 步”表述（统一 600）。
 - 保留用户改动：max_steps=600。
 - 质量门：eval_notes 4209 ≤8192 ✓、learnings 2977 ≤32768 ✓、两份均不再提 800、ruff ✓、pytest 31 passed ✓。
+
+## 本窗口（20261113 GitHub 接入）：代码已推到自己的仓库
+
+- 远程改造：原 `origin`（`https://github.com/robocurve/inspect-robots.git`）已重命名为 **`upstream`**；
+  新增 **`origin` = `git@github.com:LeanderLi1014/inspect-robots.git`**（SSH key `~/.ssh/id_ed25519`
+  已认证为 `LeanderLi1014`）。日常 `git push` / `git pull` 走自己的仓库，同步上游用
+  `git fetch upstream && git merge upstream/main`。
+- 分支：从 `main`（= `7720195`，与上游同点，故推送为快进）新建 **`grasp_red`**，已
+  `git push -u origin grasp_red`，跟踪关系已建立。`main` 保持与上游一致、未改动。
+- 提交 `f3744f3`：9 个改动文件（isaacsim `embodiment.py` +866 行、core 的
+  `embodiment/eval/policy/rollout/task/types`）+ 14 个新文件（`assets/grid` 离线 ground plane
+  资产 2MB、`download_assets.py`、`run_visual_llm.py`、`run_visual_llm_fixed.py`、
+  `record_isaac_window.py`、`view_assets.py`、两份 prior_learnings、`agent.md`/`handoff.md`/`note.md`）。
+- 未入库（`.gitignore` 已覆盖，勿手动 `git add -f`）：`logs/`（154MB 运行日志与视频）、`.venv/`（167MB）、
+  `.env`（含 `DEEPSEEK_API_KEY`）、`.mypy_cache/`、`.pytest_cache/`、`.ruff_cache/`。
+- 注意：本地 `.git/hooks` 未安装 pre-commit（`uv run pre-commit install` 才会启用），所以本次提交
+  没有跑 ruff/mypy/pytest 门禁；提交前只做了密钥扫描（无命中）。推 PR 前建议手动跑
+  `uv run pre-commit run --all-files`。
+- 遗留：git 提交身份是 `leander <8690950+li-yue00@user.noreply.gitee.com>`（gitee 邮箱），
+  GitHub 上不会把提交归属到 `LeanderLi1014` 账号；如需归属，用户可自行改
+  `git config user.email` 为 GitHub noreply 邮箱后重做提交（未擅自改配置）。
+- 下一步：若要开 PR，访问 https://github.com/LeanderLi1014/inspect-robots/pull/new/grasp_red 。
