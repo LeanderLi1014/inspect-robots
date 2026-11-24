@@ -611,33 +611,33 @@ _EEF_SEM = ActionSemantics(
     rotation_repr="none",
     gripper="binary",
     frame="base",
-    dim_labels=("x", "y", "z", "yaw", "gripper"),
-    max_step=(0.003, 0.003, 0.002, 0.05, 0.0125),
+    dim_labels=("x", "y", "z", "yaw", "pitch", "gripper"),
+    max_step=(0.003, 0.003, 0.002, 0.05, 0.05, 0.0125),
 )
 
 
 def test_info_describes_franka_eef_abs() -> None:
     emb = IsaacSimEmbodiment(action_mode="eef_abs")
     space = emb.info.action_space
-    assert space.dim == 5  # x, y, z + grasp yaw + binary gripper
+    assert space.dim == 6  # x, y, z + grasp yaw + grasp pitch + binary gripper
     sem = space.semantics
     assert sem is not None
     assert sem.control_mode == "eef_abs_pose"
     assert sem.rotation_repr == "none"
     assert sem.gripper == "binary"
-    assert sem.dim_labels == ("x", "y", "z", "yaw", "gripper")
+    assert sem.dim_labels == ("x", "y", "z", "yaw", "pitch", "gripper")
     low = space.low
     high = space.high
     assert low is not None and high is not None
-    assert np.allclose(low, [0.15, -0.45, 0.0, -np.pi / 2, 0.0])
-    assert np.allclose(high, [0.75, 0.45, 0.6, np.pi / 2, 1.0])
+    assert np.allclose(low, [0.15, -0.45, 0.0, -np.pi / 2, 0.0, 0.0])
+    assert np.allclose(high, [0.75, 0.45, 0.6, np.pi / 2, 2.2, 1.0])
     # One shape-matching reference field for the move_to tool plus the raw
     # finger pair; no eef_quat (a second (4,) field would be ambiguous) and no
     # privileged cube positions (a vision policy must not see ground truth).
     state = emb.info.observation_space.state
     assert state is not None
     fields = {field.key: field.shape for field in state.fields}
-    assert fields == {"eef": (5,), "gripper": (1,)}
+    assert fields == {"eef": (6,), "gripper": (1,)}
 
 
 def test_rejects_unknown_action_mode() -> None:
@@ -650,7 +650,7 @@ def test_compatible_with_eef_policy() -> None:
         def __init__(self) -> None:
             self.info = PolicyInfo(
                 name="eef-stub",
-                action_space=Box(shape=(5,), semantics=_EEF_SEM),
+                action_space=Box(shape=(6,), semantics=_EEF_SEM),
                 observation_space=ObservationSpace(state_keys=frozenset({"eef"})),
             )
             self.config = PolicyConfig(action_horizon=1)
@@ -660,7 +660,7 @@ def test_compatible_with_eef_policy() -> None:
         def act(self, observation: Observation) -> ActionChunk:  # pragma: no cover
             from inspect_robots import Action
 
-            return ActionChunk(actions=[Action(data=np.zeros(5))])
+            return ActionChunk(actions=[Action(data=np.zeros(6))])
 
     report = check_compatibility(_EefPolicy(), IsaacSimEmbodiment(action_mode="eef_abs"))
     assert report.ok, report.errors
@@ -698,10 +698,11 @@ def test_step_expands_eef_action_and_maps_gripper() -> None:
     # Reset fixes the top-down grasp quat (1,0,0,0) (x,y,z,w): 180 deg about x
     # maps hand +z -> world -z, so the hand-offset compensation ADDS 0.1034 to
     # the commanded z (hand sits above the observed ee point). yaw=0 keeps it.
+    # A legacy 5-D command (no pitch dim) plays upright.
     assert np.allclose(sent[:3], [0.4, 0.05, 0.15 + 0.1034], atol=1e-6)
     assert np.allclose(sent[3:7], [1.0, 0.0, 0.0, 0.0])  # top-down (x,y,z,w)
     assert sent[7] == -1.0  # fraction 0.3 <= close threshold: binary close
-    assert result.observation.state["eef"].shape == (5,)
+    assert result.observation.state["eef"].shape == (6,)
     assert {"eef", "gripper"} <= set(result.observation.state)
     # Privileged cube centroids must not leak into the policy observation.
     assert "cube_positions" not in result.observation.state
@@ -748,3 +749,145 @@ def test_capture_fixed_orientation_is_top_down() -> None:
     emb._capture_fixed_orientation({"eef_quat": np.array([[0.0, 2.0, 0.0, 0.0]])})
     quat = emb._fixed_quat
     assert quat is not None and np.allclose(quat, [1.0, 0.0, 0.0, 0.0])
+
+
+def test_expand_eef_action_pitch_tilts_toward_arm() -> None:
+    from inspect_robots_isaacsim.embodiment import _quat_rotate_xyzw
+
+    emb = IsaacSimEmbodiment(action_mode="eef_abs")
+    # 90 deg pitch about world +y points the hand's grasp axis (its +z, which
+    # is straight down at pitch 0) at world -x (the arm side): that is the pour
+    # direction the run scripts place the bowl in.
+    expanded = emb._expand_eef_action(np.array([0.5, 0.0, 0.3, 0.0, np.pi / 2, 1.0]))
+    down = _quat_rotate_xyzw(expanded[3:7].astype(np.float64), np.array([0.0, 0.0, 1.0]))
+    assert np.allclose(down, [-1.0, 0.0, 0.0], atol=1e-6)
+    # The hand-offset compensation follows the tilted quat: the ee point leads
+    # the hand by 0.1034 m along the (now horizontal, -x) hand z axis.
+    assert np.allclose(expanded[:3], [0.5 + 0.1034, 0.0, 0.3], atol=1e-6)
+
+
+def test_pitch_yaw_readback_round_trip() -> None:
+    from inspect_robots_isaacsim.embodiment import (
+        _EEF_TOP_DOWN_QUAT_XYZW,
+        _pitch_quat_xyzw,
+        _quat_mul_xyzw,
+        _quat_yaw_pitch_xyzw,
+        _yaw_quat_xyzw,
+    )
+
+    # Command -> measured quat -> readback must recover both angles in the
+    # action's [yaw, pitch] slot order, and the extractor must agree with the
+    # legacy yaw-only one at pitch zero.
+    for pitch, yaw in ((0.0, 0.0), (0.0, 0.6), (1.4, -0.3), (2.0, 0.7), (0.8, 0.0)):
+        quat = _quat_mul_xyzw(
+            _pitch_quat_xyzw(pitch), _quat_mul_xyzw(_yaw_quat_xyzw(yaw), _EEF_TOP_DOWN_QUAT_XYZW)
+        )
+        got = _quat_yaw_pitch_xyzw(quat)
+        assert np.allclose(got, [yaw, pitch], atol=1e-9), (pitch, yaw, got)
+
+
+def test_eef_state_keeps_yaw_before_pitch() -> None:
+    """The 6-D readback must fill the action's ``[.., yaw, pitch, grip]`` slots.
+
+    A transposed pair is invisible in isolation and wrecked the first live pour
+    run: commanding ``pitch`` tilted the hand correctly, but the tilt came back in
+    the ``yaw`` slot, so the next ``move_to`` inherited that number as a yaw
+    change and the governor rightly refused to rotate a grasped object. The agent
+    concluded its tilt axis was broken and burned the episode on misdiagnosis.
+    """
+    from inspect_robots_isaacsim.embodiment import (
+        _EEF_TOP_DOWN_QUAT_XYZW,
+        _pitch_quat_xyzw,
+        _quat_mul_xyzw,
+        _yaw_quat_xyzw,
+    )
+
+    emb = IsaacSimEmbodiment(action_mode="eef_abs")
+    yaw, pitch = 0.3, 1.1
+    quat = _quat_mul_xyzw(
+        _pitch_quat_xyzw(pitch),
+        _quat_mul_xyzw(_yaw_quat_xyzw(yaw), _EEF_TOP_DOWN_QUAT_XYZW),
+    )
+    group = {
+        "eef_pos": np.array([[0.5, 0.0, 0.25]], dtype=np.float32),
+        "eef_quat": np.asarray([quat], dtype=np.float32),
+        "gripper": np.array([[0.04, -0.04]], dtype=np.float32),
+    }
+    state = emb._eef_state(group)
+    assert state.shape == (6,)
+    assert np.allclose(state[:3], [0.5, 0.0, 0.25], atol=1e-6)
+    assert np.isclose(state[3], yaw, atol=1e-5), state
+    assert np.isclose(state[4], pitch, atol=1e-5), state
+
+
+def test_eef_state_gripper_slot_is_the_command_not_the_pads() -> None:
+    """Holding a cup must not turn every later move into a refused 'open'.
+
+    Isaac's gripper action is binary, so with a 56 mm cup in a 80 mm jaw the
+    pads are stuck at 70 % travel for the rest of the lift while the command
+    says 'closed'. Reporting the measurement made move_to interpolate down from
+    it, and the governor's anti-drop latch (rightly) rejected any path that
+    looked like an open - which blocked lifting the cup at all.
+    """
+    from inspect_robots import Action
+
+    emb = IsaacSimEmbodiment(action_mode="eef_abs")
+    _inject_recording_fake(emb)
+    emb.reset(Scene(id="s", instruction="pour"))
+    emb.step(Action(data=np.array([0.55, 0.0, 0.03, 0.0, 0.0, 0.0], dtype=np.float32)))
+    group = {
+        "eef_pos": np.array([[0.55, 0.0, 0.036]], dtype=np.float32),
+        "eef_quat": np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32),
+        "gripper": np.array([[0.0278, -0.0286]], dtype=np.float32),  # pads on the cup
+    }
+    assert np.isclose(emb._eef_state(group)[5], 0.0)  # the setpoint, not ~0.70
+    # Before any command the slot has nothing to echo and falls back to the pads.
+    emb._grip_setpoint = None
+    assert emb._eef_state(group)[5] > 0.5
+
+
+def test_viewport_framing_is_opt_in_and_reaches_only_the_gui_camera() -> None:
+    """Pulling the global view closer must never be able to move a policy sensor.
+
+    Isaac opens its Kit viewport ~10 m up the world diagonal, so the recorded
+    MP4 and the live window both start with the table in a tenth of the frame and
+    the first thing a human does is scroll to zoom. The adapter can now dolly that
+    camera in. Two properties make that safe enough to be a default:
+
+    (1) it happens only when a caller asks (every other task, and every headless
+        eval, keeps Isaac's framing), and a nonsense zoom becomes the nearest
+        legal value instead of a ConfigError - a viewing nicety must not be able
+        to stop a run;
+    (2) it goes through ``omni.kit.viewport``, the GUI camera, and never through
+        ``_CAMERA_RIG``, which is what the task's observation cameras are built
+        from. Reframing the human's view must not re-aim the robot's.
+    """
+    assert IsaacSimEmbodiment()._viewport_view is None, "framing must be opt-in"
+
+    emb = IsaacSimEmbodiment(viewport_view=(0.45, 0.0, 0.12), viewport_zoom=0.3)
+    assert emb._viewport_view == (0.45, 0.0, 0.12)
+    assert emb._viewport_zoom == 0.3
+    assert emb._view_applied is False  # nothing is touched until a viewport exists
+
+    assert IsaacSimEmbodiment(viewport_zoom=0.0)._viewport_zoom == 0.02
+    assert IsaacSimEmbodiment(viewport_zoom=5.0)._viewport_zoom == 1.0
+    # A tuple of ints is a tuple of floats: the arithmetic below is pxr's.
+    assert all(
+        isinstance(v, float) for v in IsaacSimEmbodiment(viewport_view=(1, 2, 3))._viewport_view
+    )
+
+    import ast
+    import inspect
+    from pathlib import Path
+
+    from inspect_robots_isaacsim import embodiment as embodiment_module
+
+    tree = ast.parse(Path(inspect.getsourcefile(embodiment_module) or "").read_text())
+    apply_fn = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "_apply_viewport_view"
+    )
+    body = ast.unparse(apply_fn)
+    assert "omni.kit.viewport" in body, body[:200]
+    assert "_CAMERA_RIG" not in body, "the framing must not read the policy rig"

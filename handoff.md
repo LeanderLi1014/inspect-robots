@@ -783,3 +783,473 @@ cd /media/li/1/inspect_robots/inspect-robots && source .env
 /media/li/1/isaac6_env/bin/python plugins/inspect-robots-isaacsim/scripts/probe_rgbd.py --settle 12 --seeds 0 1 2 3
 ```
 
+## 本窗口（换色抓取）：TARGET_CUBE 单开关 + eval_notes 精简
+
+> 需求：不想抓红色时，换抓取目标要尽量简便；同时精简 eval_notes。
+
+### 做了什么
+
+- **唯一开关**：`scripts/run_visual_llm.py` 顶部 `TARGET_CUBE = "cube_2"`（cube_1=蓝 x~0.40 / cube_2=红 x~0.55 / cube_3=绿 x~0.60）。改这一行即可换目标：instruction、eval_notes 措辞、RGB-D 颜色分割、夹爪锁存、抬升打分全部自动跟随。
+- **颜色映射单一来源**：`grasp_fsm.py` 新增 `CUBE_COLORS = {"cube_1": "blue", "cube_2": "red", "cube_3": "green"}`；`GovernedEmbodiment` 据此设置 `cube_color`。
+- **感知泛化**：`rgbd_perception.py` 的 `red_cube_mask` 泛化为 `cube_mask(rgb, color)`（红/绿/蓝通道主导判据，阈值不变）；`red_cube_mask` 保留为兼容别名；`RgbdPerception(calibration, color=...)`，`depth:` 读数行按目标颜色命名。`embodiment.py` 新增 `cube_color` 属性（默认 red）并在懒构建感知时传入。
+- **打分器改名**：`red_cube_lifted` → `cube_lifted`（metric 名同步改），旧名保留为别名，`run_visual_llm_fixed.py` 等旧引用不受影响。
+- **eval_notes 精简**：4747 → ~4385 字符（三种目标均 ≤8192），全部操作规则保留（五阶段流程、governor 四规则、步数预算、校正公式），只压缩冗余措辞；颜色全部模板化（`{target_color}` / `{ignore_colors}`）。
+- **prior_learnings 颜色无关化**：`grasp_prior_learnings.md` 去掉 red/cube_2 硬编码，改为 "target cube"，并注明三块尺寸/物理相同、规则通用。
+
+### 验证
+
+- 插件测试 74 passed（含新增蓝/绿掩码、未知颜色报错、读数行颜色命名 4 个测试）；ruff 全过。
+- 三种 TARGET_CUBE 下 instruction/eval_notes 渲染校验通过。
+
+### 注意事项 / 下一步
+
+- **cube_3（绿）在 x~0.60**，超出 eval_notes 所述 "x > 0.58 抬升失速" 边界，换绿块前先验证可达性；蓝块（x~0.40）最稳妥。
+- 若要抓场景外的新颜色（如黄）：需自制 USD 或改材质，建议在 embodiment 里仿 ground plane 覆盖方式覆写 `scene.cube_2.spawn`，不改 IsaacLab 全局源码；并在 `CUBE_COLORS`/`_COLOR_CHANNEL` 增加对应颜色。
+- `run_visual_llm_fixed.py` 仍是旧草稿，未同步本次改动。
+- 换色后首跑建议观察 `depth:` 行是否正常检出（分割阈值沿用红块标定，蓝/绿块饱和度相近，理论可用，未经真机渲染验证）。
+
+## 本窗口（通用抓取起步）：视觉伺服引擎 + 通用物体感知 + LLM 可调用伺服技能
+
+> 方向转向：用户要做**通用抓取**（如杯子），明确「既然用 LLM 代替 VLA，就不要用强约束算法把目标锁死在方块」。
+> 架构定调：**LLM 当大脑（慢规划/语义/何时调技能）+ 技能插件当肌肉（快执行）**。本窗口落地第一块技能：视觉伺服。
+
+### 结论先行
+
+- 新增三个**物体无关**的纯 numpy 模块（伺服引擎 / 通用感知 / 伺服技能）+ 24 个单测，全部离线可测、质量门绿。
+- **方块 run 零改动**：伺服技能经 embodiment 的 opt-in `contribute_tools` 钩子暴露，`servo_skill=False` 默认关闭，
+  原有 74 个方块测试 + 新增 24 = **98 passed**，ruff/format/mypy 全过。
+- **尚未实跑**（需杯子资产 + Isaac）：本窗口只验证了模块数学与闭环逻辑（合成点云/深度图/被控对象），
+  真抓杯子还需通用感知接场景 + 资产到位 + 实跑迭代。
+
+### 诚实的定位（写给下一个窗口，避免误区）
+
+- **视觉伺服通用的是「对准」，不是「抓取规划」**。抓无规则物品四步：① 分割找物体 ② **决定抓哪里**（对映面/力闭合，难点）
+  ③ 把爪对准选定位姿（伺服只做这步，物体无关）④ 闭合抬升验证。伺服是通用**执行器**，不是通用**规划器**。
+  「抓哪里」仍要靠 VLM affordance 推理或抓取网络（AnyGrasp 等），伺服补不上这块。
+- 完整通用版 = 通用感知 + 通用抓取位姿源（VLM/抓取网）+ 视觉伺服对准。本窗口做了感知 + 伺服两块。
+- 静态物体 + 好感知时，伺服比 move_to 增益有限；伺服真正价值在**闭环纠正不确定/移动目标**、对准阶段不花 LLM 调用。
+
+### 新增文件
+
+| 文件 | 作用 |
+|---|---|
+| `src/inspect_robots_isaacsim/visual_servo.py` | 物体无关笛卡尔视觉伺服（PBVS）。`CartesianServo.step` 比例修正 + yaw 最短角 wrap + 逐步钳位（匹配 `_EEF_MAX_STEP`）；`servo_align` 三回调闭环（read_target/read_eef/send_target），可被 Isaac 驱动也可用模拟被控对象单测 |
+| `src/inspect_robots_isaacsim/object_perception.py` | 通用 RGB-D 感知。**深度前景分割**（高于支撑面的点，非颜色）+ 可选 ROI/颜色 hint 排除机械臂；`object_metrics` 纯函数算质心/包围盒尺寸/高度/footprint yaw/`fill_ratio` 圆度诊断（`roundish` 时 yaw 无意义）。复用 rgbd_perception 的 CameraCalibration/几何工具，不碰方块特化逻辑 |
+| `src/inspect_robots_isaacsim/grasp_skill.py` | LLM 可调用伺服技能。`grasp_target`（物体估计→顶抓位姿，圆形保持 yaw）+ `servo_burst`（理想跟踪模型生成绝对路点）+ `ServoGraspSkill.align_burst`（感知→伺服块→ToolResult）+ `servo_grasp_tool`（OpenAI schema 工具工厂） |
+| `tests/test_visual_servo.py`（9） | wrap/钳位/比例/yaw 短角/收敛/静态收敛/移动目标跟踪/丢目标/预算 |
+| `tests/test_object_perception.py`（8） | 方块/圆柱点云度量、方vs圆 fill、深度前景分割、空场景 None、ROI 排除、颜色 hint、读数行 |
+| `tests/test_grasp_skill.py`（7） | grasp_target 质心/yaw、圆形保持 yaw、伺服块收敛/已对齐保持、align_burst 出块/无物体报错、工具 schema + ToolLibrary.execute |
+
+### embodiment.py 改动（additive，gated）
+
+- 构造参数 `servo_skill: bool = False`；属性 `_servo_perception`/`_servo_skill_obj`（懒构建）。
+- 新增 `contribute_tools(action_space)`（鸭子类型钩子，core `eval._bind_contributed_tools` 消费）：
+  仅当 `servo_skill=True` 且 `action_mode=="eef_abs"` 才返回含 `servo_grasp` 的 ToolLibrary，否则空库 → 方块 run 无新工具。
+- **关键事实**：观测 `images["base_depth"]` 是**显示归一化 uint8**，metric 深度单独存 `_last_depth`。
+  所以工具 `run` 必须是 embodiment 闭包（捕获 self 读 `_last_depth` + `_camera_calibration`），技能本体则接收 metric 深度数组以便单测。
+
+### 闭环模型（框架兼容）
+
+- 工具模型：`Tool.run(args, observation) -> ToolResult`，`ToolResult.chunk` 携带动作块由框架播放。
+- 伺服作为工具 = 每次调用读当前 metric 深度→感知→算一段伺服修正块→返回；LLM 反复调用形成**外层闭环**（块内是短开环）。
+- 伺服块用理想跟踪模型生成（每步钳位到 IK 可收敛的步限，故假设成立）；`ActionChunk` 至少 1 个动作（已对齐则返回保持）。
+
+### 质量门
+
+- 插件 `pytest tests/` → **98 passed**（原 74 + 新 24，方块测试零破坏）。
+- `ruff check` + `ruff format --check` ✓；插件目录 `mypy src` → Success（6 source files）。
+- 命令：`cd plugins/inspect-robots-isaacsim && env -u PYTHONPATH -u ROS_DISTRO -u AMENT_PREFIX_PATH -u CMAKE_PREFIX_PATH uv run --no-sync pytest tests/ -q`（mypy 同理在插件目录跑 `mypy src`）。
+
+### 下一步（待用户拍板 + 资产）
+
+1. **杯子资产**（用户自己找）：直径 50-70 mm（<80 mm 爪 span）、高 80-120 mm、有碰撞体、质量 0.1-0.3 kg。本地无杯/瓶 USD（Isaac Props 仅 Blocks/Mounts）；程序化 `CylinderCfg` 可离线代理。
+2. **通用抓取脚本**（新建，保留方块 run）：启用 `servo_skill=True` + 通用感知接场景 + LLM 提示词改为「推理抓哪里→调 servo_grasp→闭合→抬升」。
+3. **实跑迭代**（需 GPU + Isaac）：本窗口模块已离线验证，但感知接真实场景（机械臂排除、桌面高度标定、抓取高度选择）需实跑调参。
+4. 可选演进：VLA 动作专家插件（接 xpolicylab 客户端 / pi05 serve，需权重 + 5090 兼容，离线门槛高）。
+
+---
+
+## 本窗口（杯子资产到位）
+
+**用户请求**：找开源可直接下载的杯子资产，放到本地方块一起。
+
+### 资产来源（无需联网）
+
+- 本地 Isaac Sim 自带 **MuJoCo 马克杯**（Apache-2.0 开源）：
+  `/media/li/1/isaac-sim-standalone-6.0.1-linux-x86_64/exts/isaacsim.pip.newton/pip_prebundle/mujoco_warp/test_data/mug/`
+  含 `mug.obj`（2.2 MB 真实网格，Meshlab 生成，12272 顶点/24544 面）+ `mug.png`（贴图）+ `mug.xml`（物理定义）。
+- obj 单位是**厘米**（xml `scale=.01`）；原始杯身直径 ~89 mm、高 ~72 mm、带把手。
+- 原杯 89 mm > Franka 80 mm 爪 span → **缩放 0.7** 使杯身可抓。
+
+### 产出
+
+| 文件 | 作用 |
+|---|---|
+| `scripts/make_mug_asset.py`（插件内，可复现） | obj→USD 转换：y-up→z-up（绕 x +90°）+ 厘米→米 + 缩放 0.7；建刚体/圆柱碰撞/贴图材质/物理材质 |
+| `/home/li/isaac_assets/Assets/Isaac/6.0/Isaac/Props/Cups/mug.usd`（407 KB） | 杯子资产，与方块 `Props/Blocks/` 同级 |
+| `.../Props/Cups/mug.png`（37 KB） | 贴图（相对路径引用） |
+
+### USD 结构（照 red_block.usd 的物理 setup）
+
+- `/mug`（Xform，defaultPrim，upAxis Z，metersPerUnit 1）：`RigidBodyAPI` + `MassAPI`（mass 0.12 kg）。
+- `/mug/collision`（Cylinder，r=31.3 mm/h=50.3 mm，purpose=guide 不可见）：`CollisionAPI` + `material:binding:physics`→`/mug/PhysicsMaterial`。
+  **为什么用圆柱代理**：mug 网格是凹的（杯腔+把手），PhysX 动态刚体需凸碰撞；圆柱匹配杯身→夹爪抓干净稳定的圆柱（把手仅视觉）。
+- `/mug/visual`（Mesh，刚体子节点故随动）：完整 mug 网格 + faceVarying `primvars:st` + `material:binding`→贴图材质（UsdPreviewSurface + UsdUVTexture）。
+- `/mug/PhysicsMaterial`：`PhysicsMaterialAPI` static 0.8 / dynamic 1.0 / restitution 0（与方块一致）。
+- 最终尺寸：杯身直径 **62.6 mm**、高 **50.3 mm**；visual bbox z∈[0, 0.0503]（直立），把手朝 +x 伸到 0.055。
+
+### 验证
+
+- pxr（USD 0.25.11，isaac6_env 可独立导入）开 stage 检查：defaultPrim/upAxis/mpu、刚体+质量、圆柱碰撞+purpose、visual 材质绑定、物理材质绑定+摩擦、world extent 全通过。
+- `ruff check` + `ruff format --check` 脚本全过；重跑脚本可复现生成。
+- **未跑 Isaac 实spawn**（资产结构有效且镜像方块物理 setup，但 IsaacLab RigidObjectCfg 实spawn 需运行时验证）。
+
+### 关键事实 / 踩坑
+
+- pxr 独立导入可用（`KindRegistry` 新模块没有，核心 Usd/UsdGeom/UsdPhysics/UsdShade/Sdf/Gf/Vt 齐全）。
+- `UsdGeom.Mesh` 无 `CreatePrimvar`→用 `UsdGeom.PrimvarsAPI(prim).CreatePrimvar`；primvar indices 须显式 `prim.CreateAttribute("primvars:st:indices", Sdf.ValueTypeNames.IntArray)`（否则 Empty typeName 报错）。
+- 写 `/home/li/isaac_assets`（workspace 外）本环境未被沙箱拦。
+- 资产路径可经 `{ISAAC_NUCLEUS_DIR}/Props/Cups/mug.usd` 解析（镜像根 `/home/li/isaac_assets/Assets/Isaac/6.0/Isaac`，与 red_block 同机制，本地命中不联网）。
+
+### 下一步（资产已就绪，剩脚本 + 实跑）
+
+1. **通用抓取脚本**（新建，保留方块 run）：用 `Props/Cups/mug.usd` 替/增物体，启用 `servo_skill=True` + 通用感知接场景 + LLM 提示词改「推理抓哪里→调 servo_grasp→闭合→抬升」。抓取高度建议杯身中部（~0.025 m）。
+2. **Isaac 实跑迭代**：验证 RigidObjectCfg 实spawn 圆柱碰撞代理、机械臂排除、桌面高度标定、抓取高度调参。
+3. 可选：若要更真碰撞（含把手）可改凸分解；若要原尺寸杯可改抓把手（GRASP_SCALE=1.0）。
+
+---
+
+## 本窗口（通用抓取脚本建立）
+
+**用户请求**：「建立」（接上窗口末问「要我现在就建通用抓取脚本吗」）。
+
+### embodiment.py 改动（4 个 additive 参数，默认保方块零改动）
+
+- `scene_hook: Callable[[Any],None] | None = None`：在 `_ensure_env` 里 `parse_env_cfg` + `_localize_ground_plane` 后调用，改 `env_cfg.scene`（换物体/改位姿/禁事件）。
+- `perception_mode: str = "cube"`（"cube"|"object"）：`_rgbd_lines` 据此选 RgbdPerception（颜色）或 ObjectPerception（深度前景）。注意两者 `.lines()` 参数顺序不同：Rgbd `(rgb, depth)` vs Object `(depth, rgb)`。
+- `servo_roi: tuple|None` / `servo_table_z: float=0.0`：传给 ObjectPerception（`_rgbd_lines` 与 `contribute_tools` 两处），ROI 排除机械臂/distractor。
+- 验证：98 passed、mypy src Success、ruff src/tests 全过（方块零回归）。
+
+### 新增 `scripts/run_grasp_mug.py`（254 行）
+
+- `MugGraspEmbodiment(GovernedEmbodiment)`：强制 `target_cube="cube_2"`/`perception_mode="object"`/`servo_skill=True`/`servo_roi`/`scene_hook`。复用 governor（hover/close/latch/staged-raise）+ `cube_lifted` scorer（读 mug 实体遥测，name="mug_lifted"）。重写 `_sync_measured_width`：喂杯身直径 `min(size_x,size_y)`（而非方块用的高度）。
+- `_mug_scene_hook(env_cfg)`：lazy import isaaclab；`cube_2.spawn=UsdFileCfg(mug.usd)` + init pos `[0.5,0,0.002]`（mug root=杯底）；cube_1/cube_3 停到 y=±0.30（ROI 外，保留实体因 stock obs term 引用）；`env_cfg.events.randomize_cube_positions=None`（EventManager 跳过 None term，固定位姿）。
+- 常量：`MUG_USD`、`SERVO_ROI=(0.42,0.66,-0.12,0.12)`（排除_rest 机械臂 x<0.42）、`GRASP_HEIGHT=0.025`（杯身中部，<governor close 门 0.03）。
+- LLMAgentPolicy：deepseek-flash、`pre_check=emb.governor.pre_check`、`depth="off"`（servo 工具闭包自读 metric 深度，与发给 LLM 的图无关）、`max_speed_frac=0.8`。提示词核心：**先在机械臂 rest 时调 servo_grasp 对准**（手移过 mug 后深度前景可能看到机械臂）→验证→闭合→试抬→分段抬升。round mug 保持 yaw~0。
+
+### 关键事实 / 设计决策
+
+- stock stack 场景实体是 `RigidObjectCfg + UsdFileCfg`（active cfg 已用本地绝对路径），换 mug 只需改 `cube_2.spawn.usd_path`；保留实体名 cube_2 使 governor probe/scorer 零改动跟踪 mug。
+- active IsaacLab 在 `/home/li/IsaacLab`（python import 解析于此）；EventManager `_prepare_terms` 遇 `term_cfg is None` continue→可安全禁事件。
+- **机械臂排除是难点**：ObjectPerception 深度前景含机械臂；v1 用 ROI + 「rest 时先调 servo」缓解，完全鲁棒需语义分割（超出范围）。需实跑调 ROI。
+- governor pre_check 主要针对 move_to；servo_grasp chunk 只对准（开爪）故安全；step 级 latch 仍保护每个 action。
+
+### 质量门
+
+- 插件 98 passed、mypy src Success（6 files）、ruff src/tests 全过；两脚本（make_mug_asset/run_grasp_mug）ruff check+format 全过。
+- 脚本离线可导入（isaac6_env python，顶层 import 不触发 Isaac；isaaclab import 在 hook 内 lazy）。
+- **未跑 Isaac 实spawn**：mug 实spawn、ROI/机械臂排除、抓取高度需运行时迭代。
+
+### 下一步（当前待办：Isaac 实跑）
+
+1. 实跑：`cd plugins/inspect-robots-isaacsim && source ../../.env && /media/li/1/isaac6_env/bin/python scripts/run_grasp_mug.py`（可 `--headless`）。
+2. 验证：mug 是否正立spawn在桌面、servo_grasp 是否锁 mug（非机械臂/cube）、object 读数是否准、抓取高度是否夹住杯身。
+3. 调参：SERVO_ROI（机械臂排除）、GRASP_HEIGHT（夹住杯身中部）、必要时 mug init z。看 logs/mug_cam.mp4 复盘。
+4. 可选：若 servo 在机械臂进入 ROI 后锁错目标，考虑给 servo_grasp 传 color hint 或语义分割；若需原尺寸杯改抓把手。
+
+---
+
+## 本窗口（杯身实跑成功 → 升级抓杯把）
+
+### 杯身实跑结果（用户跑 GUI 版）
+
+- **物理成功**：servo_grasp 趁臂 rest 锁杯身质心 (0.508,-0.001)→174 伺服步对准→LLM move_to 压 z 0.024（进 close 门 0.03）→闭合（HELD、gap 58mm）→分段抬 0.05→0.085→0.105（0.09 被 4.5cm 帽拒）→done。eef z≈0.097、杯子离桌 HELD。episode_length 311。
+- **架构证实**：不是纯伺服——LLM（deepseek-flash）全程主导 ~8 次工具调用决策，servo_grasp 只是其中一个「对准」工具。每行 `[agent] <<` 是 LLM 推理，`usage` 是 token 用量。
+- **`mug_lifted=0.0` 诊断**：判分标定问题。scorer `min_z=0.10` 按方块中心标定，读 mug 根节点（杯底）z；杯底相对 eef 低 ~0.023m，eef 0.097→杯底峰值 ~0.074<0.10→判 0。抓取本身成功。
+- **遗留小 bug（已修）**：viewport 录像 ffmpeg 报 `Unrecognized option 'crf'`——根因：`_finalize_video` 用 `shutil.which("ffmpeg")`（Isaac 改过的 PATH 下解析到缺 libx264/crf 的构建），而相机用的 `_encode_frames` 走绝对路径 `/usr/bin/ffmpeg`+清 LD 环境+glob。已把 `_finalize_video` 改用同一 `_encode_frames` helper（embodiment.py）。离线合成帧实测编码 ok=True、mp4 生成。相机视频 `mug_cam.mp4` 一直正常。
+
+### 升级抓杯把（用户要求：min_z 更高 + 抓把 + 调大 + 物理属性）
+
+- **资产** `scripts/make_mug_asset.py`：`GRASP_SCALE=1.0`（原尺寸杯身 89.4mm/高 71.9mm，>80mm 爪 span 故必须抓把）、`MASS_KG=0.35`（真实陶瓷杯）。新增**杯把外侧竖杆碰撞盒** `/mug/handle_collision`（UsdGeom.Cube size=1 + translate/scale 到 bar bbox；中心 (0.0707,0,0.0393)、size (0.0156,0.0145,0.0436)，y=14.5mm 为捏厚）；与杯身圆柱同为 /mug 刚体子节点、同绑 PhysicsMaterial。重力由 scene_hook `RigidBodyPropertiesCfg(disable_gravity=False)` 启用。pxr 验证：RigidBodyAPI+MassAPI(0.35)+两碰撞体（guide）全过。
+- **servo 技能** `grasp_skill.py`：`grasp_target(..., offset=(0,0))` x/y=质心+offset；`align_burst(..., grasp_offset=(0,0))`；`servo_grasp_tool` schema 加 `grasp_offset_x/y`。`embodiment.py` 闭包传 `grasp_offset=(args.get('grasp_offset_x') or 0, ...)`。
+- **governor** `scripts/grasp_fsm.py`（注意：在 scripts/ 不在 src/）：`GraspGovernor.__init__` 加 `jaw_window=JAW_WINDOW`/`finger_empty=FINGER_EMPTY`（存实例 attr，用于 `_cube_in_jaw`/`_pads_on_something`/`status_lines`）；`set_cube_width_mm` 下限 15→5mm（杯把细）；`GovernedEmbodiment.__init__` 加同名参数转发。默认值保方块零改动。
+- **脚本** `run_grasp_mug.py`：`GRASP_HEIGHT=0.028`（杯把下部 z≤0.03 close 门）、`GRASP_OFFSET_X=0.065`、`HANDLE_WIDTH_MM=14.5`、`MIN_LIFT_Z=0.15`、`MUG_JAW_WINDOW=0.09`、`MUG_FINGER_EMPTY=0.003`。`MugGraspEmbodiment` setdefault jaw_window/finger_empty；`_sync_measured_width` 改喂 HANDLE_WIDTH_MM。instruction/eval_notes 重写为抓杯把（+x offset、细杆 14.5mm、抬到 eef z~0.185 使杯底过 0.15）。
+
+### 关键事实 / 设计决策
+
+- **杯把几何**（scale1.0）：杯把外侧竖杆 x≈0.0785、y 厚 14.6mm、z 0.018–0.061；夹爪沿 y（yaw0）捏竖杆。指缝 ~7.3mm>原空夹阈 6mm 但边际，故 mug 降 finger_empty=0.003。
+- **偏移夹持难点**：杯中心（根节点）偏离抓取点 ~0.07m>原 JAW_WINDOW 0.03→`_cube_in_jaw` False→latch 不 arm。故 mug 宽窗 0.09。grip_dxy≈(-0.07,0)、grip_dz≈-0.028 随抬升保持不变→continuity OK。
+- **scorer 读杯底 z**：min_z=0.15 需 eef z≥0.178（杯底=eef-0.028）；提示词抬到 0.185→杯底 ~0.157。
+- governor 代码在 `scripts/grasp_fsm.py`（run_grasp_mug `from grasp_fsm import ...`），**不在 src/**。
+
+### 质量门
+
+- **2641 passed, 6 skipped**（全仓 suite，方块零回归）、mypy src Success（6 files）、ruff src/scripts All checks passed。
+- governor 离线验证：杯把（宽窗 0.09+finger_empty0.003）latch=True；方块默认 governor 对杯把偏移=False（正确拒）；方块 face-to-face 默认=True。
+- run_grasp_mug.py 离线导入 OK（isaac6_env），常量/类/offset 接线全对。
+- **未跑杯把 Isaac 实spawn**：杯把碰撞可捏性、offset 锁定、宽窗 latch、抬升高度需运行时迭代。
+
+### 下一步（当前待办：杯把 Isaac 实跑）
+
+1. 实跑：`cd /media/li/1/inspect_robots/inspect-robots/plugins/inspect-robots-isaacsim && source /media/li/1/inspect_robots/inspect-robots/.env && /media/li/1/isaac6_env/bin/python scripts/run_grasp_mug.py`（可 `--headless`）。注意工作区根多一层 `inspect-robots`。
+2. 验证：mug 正立 spawn（重力）、servo_grasp+offset 是否锁杯把杆（非杯身/臂）、闭合 HELD gap~14.5mm、宽窗 latch arm、抬到 eef z~0.185 使 `mug_lifted=1.0`。
+3. 调参：`GRASP_OFFSET_X`（杯把杆 x）、`GRASP_HEIGHT`（杆下部）、`SERVO_ROI`（臂排除）、必要时 `MUG_JAW_WINDOW`。看 logs/mug_cam.mp4 复盘。
+4. 可选：若杯把太细夹不稳，加厚碰撞盒或改抓杯把上横杆。（viewport ffmpeg crf bug 已修。）
+
+---
+
+## 本窗口（杯把首跑：夹取成功但抬升失败 → 修摆动误判 + 视频确认）
+
+### 杯把首跑结果（用户跑 GUI）
+
+- **夹取成功**：servo_grasp(grasp_height=0.028, grasp_offset_x=0.065) 锁杯把杆（质心 0.512+0.065→eef x0.577）→172 伺服步→sleep  settle z0.0297→闭合 HELD 指缝 13.6mm（细捏）→宽窗 latch ARMED。杯把碰撞盒+offset+governor 宽窗全生效。
+- **抬升失败**（mug_lifted=0.0，episode_length 570/600）：只抬到 eef z≈0.0835（杯底 ~5-6cm），未到 0.15。链条：首次抬升 z0.0745 报 SLIPPING（杯摆动漂移>12mm）→LLM 下降 re-seat→SLIPPING sticky 拒抬→反复开合爪（每次 ~80 步）烧预算→z0.082 latch RELEASED（漂出 JAW_WINDOW）→NOTHING HELD 且爪闭（grip0.17）→pre-check close 门拒所有抬升→预算耗尽。
+- **关键诊断**：指缝全程稳定 13.6mm（杯把真被夹住），是 governor 的**位姿判据对悬挂摆动太敏感**（杯被把吊起自由摆/倾，根节点相对夹爪漂移）。立方体调的 SLIP_DRIFT=0.012/JAW_WINDOW 不适配。
+
+### 修复
+
+- **governor** `scripts/grasp_fsm.py`：`GraspGovernor.__init__`+`GovernedEmbodiment.__init__` 再加 `grip_window=GRIP_WINDOW`/`slip_sag=SLIP_SAG`/`slip_drift=SLIP_DRIFT` 可配置（存实例 attr，用于 `_cube_in_jaw` vertical / `_slipping`）；默认保方块。
+- **脚本** `run_grasp_mug.py`：`MUG_JAW_WINDOW=0.12`（原0.09）、`MUG_GRIP_WINDOW=0.10`、`MUG_SLIP_SAG=0.035`、`MUG_SLIP_DRIFT=0.04`（原0.012）；`MAX_STEPS=900`（原600）。子类 setdefault 这三个新参。提示词：BUDGET 900+规划（servo一次~170/闭合一次~80/留400+抬升）、抬升帽问 4.2cm（避 4.5 边界拒）、GRASP SENSOR 加「摆动不是掉落，指缝稳定就不要开合爪」。
+- **视频 UX** `embodiment.py`：`_finalize_video` 加 `print("[video] finalize viewport: ok=... count=... out=...")`（原成功走 logger.info 被 WARNING 级过滤，用户看不到）。
+
+### 视频现状（两种都成功）
+
+- `logs/mug_cam.mp4` 484KB（近景 near_rgb，190帧）+ `logs/mug_run.mp4` 2.1MB（视口，crf 修复生效）。用户「没看到视频」是因为视口成功消息被日志级别过滤（文件其实生成了），已加 print。
+
+### 质量门
+
+- **2641 passed, 6 skipped**（零回归）、mypy src Success、ruff src/scripts 全过。
+- 离线摆动模拟（eef z0.028→0.0835、杯中心摆 +2.5cm x/+1cm y）：旧阈（slip_drift0.012）slipping=True（bug）→新阈（0.04）holding=True/slipping=False。
+- **未重跑 Isaac 验证抬升修复**。
+
+### 下一步（当前待办：重跑验证抬升）
+
+1. 重跑：`cd /media/li/1/inspect_robots/inspect-robots/plugins/inspect-robots-isaacsim && source /media/li/1/inspect_robots/inspect-robots/.env && /media/li/1/isaac6_env/bin/python scripts/run_grasp_mug.py`。
+2. 验证：抬升过程不再误报 SLIPPING/RELEASED、HELD 保持到 eef z~0.185、`mug_lifted=1.0`（杯底过0.15）、900 步够用。看 `[video] finalize viewport: ok=True` 确认视口录像。
+3. 若仍摆动过大超 0.12 窗：再宽 `MUG_JAW_WINDOW`/`MUG_SLIP_DRIFT`，或考虑用指缝 （而非位姿）作夹持主判据。若杯把夹不稳滑脱：加厚碰撞盒或改抓上横杆。
+4. 看 logs/mug_cam.mp4（近景）复盘夹爪与杯把。
+
+---
+
+## 本窗口（在线 Affordance 感知改造：删除物体侧离线先验，计划已批准并实施完成）
+
+### 背景（用户方向性批评）
+
+杯把抓取原靠离线量 USD 资产的三常量（`GRASP_OFFSET_X=0.065`/`GRASP_HEIGHT=0.028`/`HANDLE_WIDTH_MM=14.5`）：真实场景没有 USD 可量，**只能靠 LLM+视觉伺服**。用户定调：LLM 决策、伺服执行，后续 VLA 等动作专家插件都挂在同一 LLM 决策框架下。计划文件：`在线Affordance感知改造`（已批准，禁编辑）。
+
+### 改动（均 in plugins/inspect-robots-isaacsim）
+
+- **感知层** `src/.../object_perception.py`：
+  - `HandleEstimate`（frozen dataclass）：`dir_x/dir_y`（杯身中心→杆中心单位向量）、`x/y`（杆中心，基座系）、`z_low/z_high`（5–95 百分位）、`pinch_m`（突出部较短水平主轴跨度=可捏厚度）、`area_px/n_points`；`direction_label` 属性（±x/±y）。
+  - `_fit_body_circle(xy)`：**RANSAC 圆拟合**（rng(0) 固定种子、32 次三点外接圆、band `_SHELL_BAND=0.004` 内点计数、最多内点局部坐标 Kasa LSQ 精化）；失败回退均值+percentile60。
+  - `handle_affordance(points)`：≥160 点→拟合杯身圆→候选 r>r_body+0.008→5mm bin 栅格 `_largest_component`→corner guard（簇均距−r_body<2×margin 拒，方块/纯圆都正确拒）→pinch=min(u_ptp,v_ptp)→outer u≥p60 均值为 bar 瞄准点→z 带。
+  - `estimate()` 旁挂 `self.last_handle`；`lines()` 追加 `handle: dir +x, bar (x, y), z lo-hi m, pinch mm | aim offset = bar - object centroid (RGB-D derived)`，无则 `no protrusion detected`；NOT DETECTED 路径仍单行。
+- **技能层** `grasp_skill.py`：`grasp_target(..., yaw_override=None)` 非 None 优先；`align_burst(..., grasp_yaw=None)` 传入并在 note 标 `(commanded override)`；schema 加 `grasp_yaw`（number：横捏感知杆，dir±x→0、dir±y→±1.57）。`embodiment.py`：闭包读 `args["grasp_yaw"]`；新增 `last_handle_estimate` 属性（`getattr(self._rgbd, "last_handle", None)`，颜色分割路径安全 None）。object 模式 handle 行经 `_rgbd.lines()` 自动进观测（零接线）。
+- **标定在线化** `scripts/grasp_fsm.py`：`GraspGovernor.set_jaw_window(w)`（限幅 0.02–0.20，越界 `_say` 警告保持现值；默认构造不变→方块零回归）。`scripts/run_grasp_mug.py`：删三先验常量；`_sync_measured_width` 改读感知：`set_cube_width_mm(1000*pinch)`（5–100mm 门在 governor）+ 首次用 `reach=hypot(bar−centroid)`、`set_jaw_window(clamp(reach+0.04, 0.03, 0.15))`（`_jaw_window_synced` 标志）；instruction/eval_notes 重写为 7 步决策流（LOOK/DECIDE(size vs 0.08 span)/COMPUTE(offset=bar−centroid、height=z带下段≤0.03、yaw 按 dir)/ALIGN(趁 rest 先调)/VERIFY(±1cm 微调一次)/DEGRADE(看图估 offset)/CLOSE/LIFT），不含任何物体数值先验；MUG_* 保留为容差**初值**（感知到达后在线覆盖）。
+
+### 关键教训（算法迭代链，后续真实点云同理）
+
+均值质心/p92 跨度播种/percentile60/全局 Kasa 全部失败：相机把圆柱杯身看成**薄壳弧**，密集把簇拉偏任何对称估计（Kasa 不平移局部化还病态 center=(1.02,0)）；只有 **RANSAC 三点圆**对全环/近侧弧/噪声/把手共存都稳健。SearchReplace 教训：original_text 只圈要改的行，多带函数开头会误删代码。
+
+### 质量门（全过）
+
+- 插件 `uv run --no-sync pytest -q tests`：**105 passed**（新增：handle_affordance×4、yaw override×2、set_jaw_window、last_handle_estimate；width 边界测试改对 5mm 新下限）。
+- 根仓：**2641 passed, 6 skipped**（方块零回归）；ruff format+check src/scripts/tests 全过；mypy src Success（6 files）。
+- **USD 网格 sanity（ isaac6_env python + pxr）**：mug.usd 真实顶点(12272)+spawn 偏移→抽样 6000→`handle_affordance`→`+x, bar (0.5736, 0.0001), z 0.0261-0.0566, pinch 15.75mm`，与被删先验（bar 0.575/14.5mm/0.018-0.061）一致；LLM 算术 offset≈0.069 自洽原 0.065。
+
+### 下一步（当前待办：在线 affordance 的 Isaac 实跑）
+
+1. 实跑：`cd /media/li/1/inspect_robots/inspect-robots/plugins/inspect-robots-isaacsim && source /media/li/1/inspect_robots/inspect-robots/.env && /media/li/1/isaac6_env/bin/python scripts/run_grasp_mug.py`（GUI 或 `--headless`）。
+2. 验收链：观测含 `handle:` 行→LLM 下发的 offset/grasp_height/grasp_yaw 来自传感行算术（非先验）→首次闭合 HELD（gap≈感知 pinch）→摆动不误判→分段抬升→eef z≈0.185→`mug_lifted=1.0`；复盘 logs/mug_cam.mp4 + logs/mug_run.mp4。
+3. 风险点：真实相机只看到近侧弧+边缘噪声（RANSAC band±4mm 未验证）；臂遮把时 handle 行失效→DEGRADE 路径看图估；必要时调 SERVO_ROI/容差初值（物体侧已无可调常量，这是设计目标）。
+4. VLA 挂载契约已立：动作专家=另一个 contribute_tools 插件（tool schema + 传感行），本次未实现。
+
+---
+
+## 本窗口（泛化性改造：感知列举不选择 + set_roi + SensingExtension 契约，代码就绪）
+
+### 背景（泛化性讨论收敛出的三项架构决策，用户批准后实施）
+
+用户追问「改 LLM 指令能否直接改抓取目标/形状颜色泛化」。讨论定位：`_largest_component` 是感知层**越权劫持语义选择**的缺陷（单前景假设）；搜索窗写死限制了「往哪看」；传感行词表应是**冻结的格式契约**而非提示词文本。原则：**感知列举不选择，选择是 LLM 的语义权**。本轮无计划文件，按 g1-g7 todo 实施。
+
+### 改动（均 in plugins/inspect-robots-isaacsim）
+
+- **泛1** `rgbd_perception.py`：新增 `_components(mask)`（run-length union-find 拆 8-连通域，按面积降序，O(rows)）；`_largest_component` 改为其 top-1 wrapper（方块/颜色路径行为字节级不变）。
+- **泛2** `object_perception.py`：`SensingExtension` Protocol（`contribute_sensing(depth, rgb, context) -> list[str]`，行格式 `name: field=value | provenance`、纯描述性、公制基座系）；`BlobEstimate`（object+handle 成对）；`ObjectPerception.scene()`→每连通域（≥`_MIN_PIXELS`=40、≤`max_blobs`=3）独立 metrics+handle_affordance，blob0 镜像到 `last_estimate/last_handle` 保旧消费方；`roi` 改普通实例属性（可被 set_roi 热改）；`lines()` 单 blob 保持无编号历史行，多 blob 输出 `object[0..K]:`/`handle[i]:` 成对编号行；`estimate()` 兼容层不变（=scene()[0]）。
+- **泛3** `grasp_skill.py`：`set_roi_tool(run, name="set_roi")` 工厂，schema `(x_min,x_max,y_min,y_max,note)` 全必填，CONTROL kind。
+- **泛4** `embodiment.py`： ctor 新参 `servo_workspace`（硬可达界）；`set_search_roi(window)`（边倒置归一→workspace 钳位→坍则 None→推到 `_rgbd`/`_servo_perception.roi` + `_servo_roi`）；`add_sensing_extension()`/`_extension_lines()`（插件异常只丢自己通道，warning 一次）；`last_blobs` 属性；object 模式观测=`rgbd.lines + 扩展行`；`contribute_tools` 返回 `[servo_grasp_tool, set_roi_tool]`。
+- **泛5** `scripts/run_grasp_mug.py`：`SERVO_WORKSPACE=(0.42,0.75,-0.35,0.35)` 常量 + setdefault 接线；eval_notes 加 **BINDING**（指令→blob 绑定：形状/颜色词绑图像、方位词绑 centroid（下=+x 右=+y）、拿不准问操作员、禁止默拿最大、算术只用同一 blob 的行）/ **SET_ROI TOOL** 段，OBJECT READOUT 改多 blob 描述，PROCEDURE 步1 加绑定。词表契约未变，纯提示词文本。
+- **泛6 测试**（新增 10 个）：`test_object_perception`（scene 列举两 blob/排序/blob0 镜像、max_blobs 截断、多行编号成对、单 blob 历史标签、mug 光栅化焊接单 blob+handle 行）；`test_rgbd_perception`（`_components` 尺寸排序/守恒/top1=历史行为/空掩码/对角连通、`last_blobs`、`set_search_roi` 钳位/归一/坍位拒绝/旧值保持、sensing 扩展追加+异常隔离）；`test_grasp_skill`（set_roi_tool schema+execute）。
+
+### 关键教训
+
+- 测试里做相机前向投影：u 必须用 `(x - cam_translation_x)`（相机在 x=0.5，写成 x 本身则全出界）；深度投影对 z≈0 的点要 clip 分母；合成 mug 的 bar 与环壁在 2.6mm/px 分辨率下有 ~6px 采样间隙，需加密 bar 采样并内端焊接到 x=0.540 才能形成单一前景轮廓。
+- `GovernedEmbodiment(action_mode="eef_abs")` 可在无 Isaac 环境下构造，用于 embodiment 方法单测（tests/test_rgbd_perception.py 惯例）。
+
+### 质量门（全过）
+
+插件 **115 passed**（+10）；根仓 **2641 passed, 6 skipped** 零回归；ruff format+check 全过（3 文件重排+1 修复）；mypy src Success（6 files）。**尚未 Isaac 实跑**（与上窗口第 12 条一同待验）。
+
+### 下一步
+
+1. Isaac 实跑验收链同上窗口，额外验证：若 distractor 立方体入窗出现 `object[i]:` 编号行时 LLM 能按 BINDING 选对 mug 并用 `set_roi` 收窄窗口。
+2. 后续演进（未开工）：多 blob 时 `_sync_measured_width` 现读 blob0 的 handle，实跑若靠 distractor 入镜可改为按绑定结果选 blob；VLA 动作专家按 `SensingExtension` + tool schema 双契约即挂即用。
+
+---
+
+## 本窗口（倒水任务 + 通用 runner：6 维 pitch 契约增量，代码就绪待 GUI 实跑）
+
+**用户请求链**：杯身 GUI 实跑复盘（mug_lifted=0.0，LLM 用在线传感行测得杯身 0.089m>0.08m 爪宽、按 DECIDE 兜底转杯把——泛化链路验证成功，卡点纯物理）→「找小杯子夹杯身倒伪水进碗」→「**生成一个通用的 run...py，后续任务都在这个文件里改，验证泛化性**」→「不需要评分，只要有视频，人工目测」。
+
+**泛化公式（与用户达成的架构共识）**：「维内零改动、跨维扩契约」——动作空间自由度内的任务组合零改动；出新自由度才做一次性增量（bounds+labels+解码一行+governor 规则+提示词一句）。本次 pitch 第 6 维即首次实战检验；核实过限制是**指令接口维度**而非 Franka 7 自由度硬件。
+
+### 改动（均 in plugins/inspect-robots-isaacsim）
+
+| 文件 | 改动 |
+|---|---|
+| `src/.../embodiment.py` | 动作空间 5→6 维 `[x,y,z,yaw,pitch,gripper]`：`_EEF_WORKSPACE_LIMITS` 加 `(0.0,2.0)`、`_EEF_MAX_STEP` 加 0.05、`dim_labels` 加 pitch；`_expand_eef_action` 复合 quat `Ry(pitch)@Rz(yaw)@top-down`，**5 维旧指令向后兼容**（pitch=0）；新 helper `_pitch_quat_xyzw`/`_quat_pitch_yaw_xyzw`（先从 hand +z 轴取 pitch=atan2(-z[0],-z[2])，再 Ry(-p) 反倾斜取 yaw；p=0 与旧 `_quat_yaw_xyzw` 精确一致）；readback `StateField("eef",(6,))`；ctor 新参 `episode_length_s=40.0`（倒水 75s=1500 步，原硬编码 40s）；servo 闭包透传 `blob=int(args.get("blob") or 0)` |
+| `scripts/grasp_fsm.py` | 列常量 `_X.._GRIP=0..5` + `_grip_col(width)` 兼容 5/6 维；`GraspState.pitch` + sync；**倾斜安全规则**：pitch 改变>容差 0.05 时——空手拒绝（"pitch may only change while an object is held"）、持物但路径 min(z)<TILT_MIN_Z=0.20 拒绝（"Lift higher first"）；enforce/pre_check 按宽度选 grip 列 |
+| `scripts/general_assets.py`（**新建**） | pxr 离线程序化资产（无网络）：`make_cup` 外径 56mm<80mm 爪宽可夹杯身、`make_bowl` Ø120mm static、`make_ball` r5mm 水球；视觉=旋转面 mesh（profile 折线×n_theta 回转）、碰撞=环壁切向 box 分片+底板（**PhysX 动态刚体禁三角网格碰撞**，杯必须动态故如此设计）+RigidBodyAPI/MassAPI；`ensure_assets()` 幂等输出 `generated_assets/` |
+| `scripts/grasp_skill.py` | `align_burst(blob=0)`：blob≠0 时从 `perception.last_blobs[blob].object` 取目标（越界返回可读错误），schema 加 `"blob"` integer——补上「servo 永远对齐 blob0、杯+碗场景碗面积大抢位」的设计缺口 |
+| `scripts/run_general_task.py`（**新建 426 行，核心交付物**） | 通用 runner：顶部 **TASKS 注册表**（TaskSpec=实体槽位/水粒子几何/ROI/workspace/governor 容差/max_steps/episode_len_s/提示词附加段/视频前缀），**后续任务只改这里**；`_make_scene_hook` 把杯换进 cube_2(0.55)、碗 cube_3(0.44，-x 侧配合 +pitch 倾倒方向)、水球 setattr 为 `water_NN` 实体（IsaacLab 按 cfg 实例 `__dict__` 枚举实体，interactive_scene.py:244/874 源码确认）、禁 spawn 随机化；`_water_positions` 24 球 3 层交错网格（几何验证 max radial 0.0163≤上限）；`GeneralEmbodiment._sync_measured_width` 喂**离目标特权位姿最近的 blob** 的 size_y（修多 blob 宽度计读 blob0 的缺口）；`_base_notes` 组装 5821 字符提示词（6 维 readout/BINDING/SERVO(blob)/PITCH 语义/WATER 只靠图像/POUR GEOMETRY 嘴偏移~0.10m/8 步 PROCEDURE）；CLI `--task pour --instruction "..."`；视频 `logs/pour_run.mp4`/`pour_cam.mp4` |
+| `tests/`（+4 测试） | pitch 展开向 -x 倾倒、pitch/yaw readback 往返（atol 1e-9）、governor 倾斜规则（空手拒/低高度拒/高空 HELD 放行）、align_burst blob 选择（blob0 vs blob1 落点差、越界报错） |
+
+**根仓侧零改动**：`move_to` 的 schema/插值全由 `semantics.dim_labels`+bounds 生成（tools.py），加一维 LLM 自动获得 `targets: {"pitch": p}`——契约式增量获实证。
+
+### 关键事实 / 坑
+
+- **pitch>0 朝世界 -x（机械臂侧）倾倒**：hand 抓取轴是 +z（top-down 时指向世界 -z），旋转后 = `(-sin p, 0, -cos p)`。曾按 -z 写测试向量差点错改正确的实现。
+- pxr：`UsdGeom.Mesh.Define(stage, path)` 要 (stage, prim_path) 不是 (parent, name)；`Gf.Vec3` 不存在，用 `Gf.Vec3d`。
+- `water_NN` 走 setattr 即成为场景实体，属**未实跑验证**的机制（源码已确认枚举方式）。
+- 伪水深度传感器看不到（单球<40px 被 `_MIN_PIXELS` 过滤）→ 倒水判读只靠图像，notes 已明示 LLM。
+- SearchReplace 教训重申：original_text/new_text 换行结构必须严格对应，带尾随换行差一点会粘连两行代码。
+
+### 质量门（全过）
+
+插件 **119 passed**（+4）；根仓 **2641 passed, 6 skipped** 零回归；`ruff format`+`ruff check` src/scripts 全过；插件目录 `mypy src` Success。命令：`cd plugins/inspect-robots-isaacsim && env -u PYTHONPATH uv run --no-sync pytest -q tests`。
+
+### 下一步（当前待办：K7 GUI 实跑，用户跑并目测视频）
+
+1. 实跑（用户 GUI 习惯）：`cd /media/li/1/inspect_robots/inspect-robots/plugins/inspect-robots-isaacsim && source /media/li/1/inspect_robots/inspect-robots/.env && /media/li/1/isaac6_env/bin/python scripts/run_general_task.py --task pour`
+2. 验收看 `logs/pour_run.mp4`/`pour_cam.mp4`：水球 spawn 在杯中不泄漏→LLM 按 BINDING 选 cup blob（非碗）→夹杯身 HELD→分阶段抬升 z≥0.20→垫越碗心→分阶段 pitch 倒水→回正→放下。
+3. 已识别风险（实跑校准点）：①水球晃动触发 SLIPPING 误报（notes 教以 gap 为准，可能仍需宽 `slip_*`）；②碗成 blob0 抢位（blob 选择器已防御，看 LLM 是否用对）；③大 pitch 时 eef 达界 IK 失稳（下限 bounds 2.0 rad）；④`water_NN` setattr 实体机制首次实跑；⑤水球从环壁 box 缝隙泄漏；⑥`cup_lifted` 判分读 cube_2 z，倒水后放回属正常，不影响人工目测。
+4. 泛化性检验方式：后续新任务只在 TASKS 注册表加条目/改指令文本，不动架构——若某任务需要新自由度，按本次 pitch 模式做一次性契约增量并留 diff 给用户审。
+
+### 首跑实跑反馈（本子段）：启动即崩 → pxr 时序错（已修）
+
+- **现象**（用户 GUI 实跑）：驱动/相机信息打印后约 2.9s 报 `free(): invalid pointer` + breakpad crash；开头 Isaac 自己就警告 `Modules: ['pxr', ...] were loaded before SimulationApp was started and might not be loaded correctly`。Kit 日志（`isaacsim/kit/logs/Kit/IsaacLab/3.0/kit_*.log`）最后一行是 `omni.usd.libs-1.0.3` startup 加载它自己的 `libusd_arch/libusd_python`，紧接着就是崩溃行——**同进程两套 libusd**（standalone pxr 0.25.11 vs Kit 自带）才是根因，不是驱动/显卡问题。
+- **错在哪**：`run_general_task.py` 模块顶 `from general_assets import ensure_assets` → 该模块顶 `from pxr import ...`，在 `SimulationApp` 之前就执行。`run_grasp_mug.py` 系列从未中弹（它只用字符串路径）。
+- **修法**：父进程彻底不碰 pxr——删掉该 import，新增 `_ASSET_DIR`/`_ASSET_FILES`（镜像文件名）+ `_ensure_assets_offline()`：缺文件时 `subprocess.run([sys.executable, scripts/general_assets.py])` 在子解释器里生成；`main()` 于建 embodiment 之前先解析并打印资产路径，`_make_scene_hook(spec, assets)` 改为接收路径。
+- **验证**：`import run_general_task` 后 `'pxr' in sys.modules == False`；子进程生成产物与既有资产 **md5 完全一致**（生成确定性）；新增 2 个 AST 回归测试（模块级禁 pxr/general_assets 导入；两份 .usd 表不得漂移）。质量门：插件 **121 passed**（+2）、根仓 **2641 passed**、ruff/mypy 全过。
+
+### 第二错（本子段）：water_NN 实体缺 prim_path → STATUS error 秒退（已修）
+
+- **现象**：pxr 修复后重跑，Isaac 完整启动（`AppLauncher initialization complete` → `Parsing configuration from ... stack_ik_abs_env_cfg`）但立即 `STATUS error`，无视频（`[video] close: ... frames_dir=None`）。真正的报错在 `logs/llm-pour_*.json` 的 `error` 字段：`EmbodimentFault: Missing values detected ... for scene.water_00..23.prim_path was raised from the environment creator`。
+- **根因**：`AssetBaseCfg.prim_path` 是 IsaacLab configclass 的**必填字段**（默认值是 `dataclasses._MISSING_TYPE` 哨兵）；我用 `setattr(scene, "water_NN", RigidObjectCfg(spawn=..., init_state=...))` 造实体时漏了它。坑在于：**场景实体靠 setattr 发现能走通（机制没错），但 cfg 自身字段校验会先把整个 run 拦下**。
+- **修法**：抽出纯函数 `_water_entities(spec)` 返回 `(属性名, "{ENV_REGEX_NS}/属性名", 位置)`——路径词干必须等于属性名（env 命名空间靠它解析）；hook 里逐条 `RigidObjectCfg(prim_path=prim_path, spawn=..., init_state=...)`。
+- **验证**：① 离线用 isaac6_env 直接 `RigidObjectCfg(...).validate("scene.water_00")` 先复现报错（返回 `['scene.water_00.prim_path']`）、修复后返回 `[]`；24 个实体全验。② 新增两条单测：AST 遍历卡“runner 里所有 `RigidObjectCfg(...)` 调用必须带 prim_path/spawn/init_state”（已做**变异测试**：删掉 prim_path 行则测红）；AST 切片只 exec 水位布局部分（测试环境没装 `inspect_robots_agent`，整体 import 不进来）验 24 个实体路径/半径/z 区间。③ 整棵 stock cfg 的离线预飞不可行：`isaaclab_newton` 只在 Kit 扩展里提供（顺带记下的事实）。
+- **质量门**：插件 **123 passed**（+2）、根仓 **2641 passed**、ruff/mypy 全过。待第三次 GUI 重跑。
+
+---
+
+## run2–run19：夹杯身倒水——实跑史、当前卡点、下一步（最新窗口）
+
+### 一句话现状
+
+**夹持已经做成**（run19 实测 gap 46 mm、yaw≈0、抬升+横移 100 多步不掉），卡点变成**姿态本身**：垂直接近使手掌坐在杯口 rim 上，倾到 0.34→0.84 rad 之间手掌把杯子沿 +x 推出去。用户已判定并要求改成「平行于杯口」的侧抓。
+
+### run19 证据链（`/tmp/pour_run19.log`，视频 `logs/pour_run.mp4` 315 帧）
+
+> **录像已归档**（run19 落在默认无后缀路径上，会被下一次实跑覆盖，故已拷贝）：视口 `plugins/inspect-robots-isaacsim/logs/pour_run19.mp4`（1280×720 / 15 fps / 315 帧 / 21.0 s，md5 `2868296a…`）、近景相机 `logs/pour_cam19.mp4`、日志 `logs/pour_run19.log`。跑 run20 之前**必须先把新的 `pour_run.mp4`/`pour_cam.mp4` 改名存档**（`cp --update=none`）。
+
+| step | 读数 | 结论 |
+|---|---|---|
+| 217 | `latch ARMED at z=0.102`（gap 59.1 mm，手指仍在行程中） | 合爪发生在 seat 上 |
+| 225–324 | gap 稳定 **45.9–46.2 mm**，z 0.102→0.217、x 0.396→0.488 | **真夹住了**：Ø50 杯壁 2 mm 过盈，命中预测带 44–52 mm |
+| 334 | pitch 0.339，gap 46.2 mm | 小倾角仍安全 |
+| 340（视频帧） | 杯子已离手，在空中**几乎竖直、开口朝上**，位于夹爪 **+x 侧** | 是被**推**出去的，不是倒出去的 |
+| 348 | pitch 0.835，`latch RELEASED at z=0.218`，gap 0.2 mm | 夹空 |
+| 630 | 恢复尝试（躺杯 yaw −0.785）gap 0.2 mm | 躺杯侧夹也未成，`STATUS error` |
+
+根因是**几何不是参数**：手掌碰撞块 63×20 mm，底面在 readback 上方 37.4 mm、长轴 31.6 mm 沿 hand x；垂直接近时它必然落在 rim（这就是 SEAT，也是唯一让下降停住的接触）。绕 world y 倾 p 时手掌底面 +x 侧下沉 31.6·sin p（p=0.34 即 17 mm）、−x 侧抬起，下沉侧压在 5 mm 薄壁 rim 上，其法向力带水平分量 → 整只 ~100 g 杯子被推走，爪垫只有摩擦、抵抗不了侧推。再叠加「夹持段在杯顶、杯底吊在 97.6 mm 杠杆末端」的倾转力矩，中倾角必丢。**run10–19 每次都在中倾角丢，与 yaw / gap / 摩擦系数无关，就是这个结构。**
+
+### 本窗口修好并已被 run19 验证的三项
+
+1. **爪线轴 = hand 自己的 y，不是 x**（pxr 读 `panda_instanceable.usd`：两个 prismatic joint 都声明 `axis=X`，但 `localRot0 = ±90° 绕 x`，复合后在 hand 系 = (0,+1,0)/(0,−1,0)；碰撞盒也从关节处 y=0 向外长到 ±26.4 mm、x 只有 ±10.5 mm）。base quat (1,0,0,0) 把 hand y 映到 world y = pitch 旋转轴 ⇒ **yaw=0 才是爪线落在倾斜轴上的安全姿态**。此前 17 轮提示词全线写反（yaw=±1.57 把爪线搬进倾斜平面，还继承了 x 向 16 mm 系统感知偏差：run18 blob x=0.396 vs spawn 0.380，y 只差 0.6 mm）。
+2. **SEAT 定律**：`GRIP_SEAT_Z = CUP_RIM_Z − PALM_ABOVE_TIP = 0.0996`；seat 处真正被夹的是 rim 往下到指尖的 46 mm 杯身（= `PALM_ABOVE_TIP + PAD_BELOW_TIP`）；`HELD_ROOT_DROP = GRIP_SEAT_Z − CUP_FOOT_Z = 0.0976`（此前误写成 0.0374，使 grip_window 只有 0.067，**真抓住也不 latch**）。
+3. **governor 两个死锁级 bug**（`grasp_fsm.py`）：① `closing` 从「命令状态」改成「跃变」`not opening and grip_start > GRIP_OPEN_FRACTION`——否则空中失锁后每一个纯移动都被当成空中合爪拒绝，整局冻死（run18 就是 `a close is only allowed at z <= 0.115` 三连拒）；② 新增 `_grip_offsets()`，把倾斜必然产生的摆臂位移 `drop·sin p` / `drop·cos p` 从 `_cube_in_jaw`/`_slipping` 里减掉，否则 p=0.9 时 98 mm 悬垂被读成 80 mm「离轴」，倒到一半自己释放 latch。
+
+### 顺带交付：全局视口拉近（用户诉求，run19 已生效）
+
+- `IsaacSimEmbodiment(viewport_view=(x,y,z), viewport_zoom=0.3)`：读回 Kit 视口相机当前 eye/target，沿**同一条视线**把距离缩到 `zoom` 倍、中心移到 `viewport_view`（`omni.kit.viewport.utility.camera_state.ViewportCameraState` 的 `set_position_world`/`set_target_world`，rotate=True）。方向不发明，所以用户手动调过的视角能保留。
+- 只碰 GUI 相机，不碰 `_CAMERA_RIG`（策略传感器），有回归测试锁死这一点。
+- runner：`TaskSpec.view` + `view_zoom`，pour = `(0.45, 0.0, 0.12)` / 0.3；CLI `--view-zoom`（1.0 = 交回 Isaac）。Isaac 开机视口原本在 ~10 m 外，桌面只占画面 1/10。
+
+### 与用户讨论定下的泛化架构（本轮结论，尚未实施）
+
+知识分三类，**只有第二类伤泛化**：
+
+| 类别 | 例子 | 处理 |
+|---|---|---|
+| 本体事实（跨任务/跨物体不变） | 爪线轴、满开 80 mm、手掌底面 37.4 mm、pad 带 −8.8..+44.9 mm | **可以给 LLM**（等于人手手册）；不给就是让它用 19 轮试错重新发现 |
+| 实例标定（绑死这只杯子） | rim 0.137、seat 0.0996、HELD_ROOT_DROP、倒水位 | **不写进提示词文本**，改为「读回 + 探针」派生后作为 sensing 行输出 |
+| 定律/策略（无量化纲） | 「掌心压在口沿上，倾转时口沿会被推开」「夹持点靠近质心、倾转轴穿过夹持段」 | **用文字给**，这是泛化推理的骨架 |
+
+现存的债：`CUP_R_OUT/CUP_HEIGHT/CUP_WALL` 是 `general_assets.make_cup` 的**手抄镜像**，靠 `assert ..., "mirror drifted"` 当保险丝——换一只杯子要改 3 个常量 + 重算 seat + 重写提示词句子，这不是泛化。
+
+**关键澄清（用户追问「下载资产没有 props.json 怎么办」）**：props.json 只是「我们自己生成时」的捷径，不是前提。泛化版本是两个来源：
+
+- **read-back**（任意 USD/GLB 都能读）：包围盒（`UsdGeom.BBoxCache(..., useExtentsHint=True)` + `TraverseInstanceProxies()`）、`metersPerUnit`/`GetUpAxis()`、collider approximation、`PhysicsMassAPI`；内腔/壁厚用 rim 高度切一层 mesh 顶点做半径直方图取双峰。
+- **在线探针**（文件里根本没有的量）：seat 可以**测**（空手沿轴下降到 readback 停住 = run17 的 0.104，程序化即可）；`HELD_ROOT_DROP` **必须测**（下载资产的刚体原点位置任意，只能在合爪后用 `read_target_cube()` 读回 root 相对 readback 的偏移）。
+- 开源资产新出现的自由度：手柄（夹持点要抱柄的对侧、外接圆被柄撑大）、非圆柱截面、mesh 碰撞壳（PhysX 网格接触比光滑圆柱更「抓」）、**只有 render mesh 没有碰撞壳**（→ 兜底：只补物理壳不改视觉，别写死几何常量）。
+
+### 下一步（顺序已定，未开工）
+
+1. **离线可达性探针**（不跑 LLM，boot ~3 min）：命令 eef 到候选侧抓位姿，读回跟踪误差 + 是否撞桌面/碗，定出侧抓的 hand(x,z) 与从 +x 还是 −x 侧抱。**只为定 governor 门限与伺服基准，不进提示词。**
+2. `scripts/asset_probe.py`：任意 USD → `AssetGeometry`（foot/rim/height/r_out/r_in/wall/collider_kind/mass/up/metersPerUnit），子进程跑（pxr 禁入主进程），输出 JSON。
+3. `EntitySpec` 加 `usd=` 入口（`kind=` 退化为内置生成器的特例），两条路都过同一个 probe。
+4. 启动期 stall probe + grip probe：实测 seat / root offset 与文件读回交叉校验，差 > 5 mm 以实测为准，两者都打日志（不一致 = 资产有意外）。
+5. **侧抓改造**：pitch 语义从「倾倒角」变「绝对腕角」——抓取 pitch≈π/2、倒完 ≈π/2+1.7≈3.27 ⇒ `_EEF_WORKSPACE_LIMITS` 的 pitch 上限（现 2.2）要抬；`TILT_MIN_Z`、SEAT 那套高度门限、`grasp_height`、提示词姿态句子全部改侧抓语义。附带好处：爪线仍是 hand y = 倾斜轴（run19 刚验证的优势保留），手掌远离 rim，力臂从 97.6 mm 降到 ≈0。
+6. 提示词去数字化（只留定律句），数字走 sensing 派生行。
+7. 再实跑。判据：侧抓合爪 gap、倾到 1.7 rad 不释放、`CENSUS: N in the bowl` 显著 > 0。
+
+### 已交付：布局派生化（用户选定「推荐方案」，本窗口末）
+
+背景：用户问「改杯子位置该改哪里」。调研发现真值只有 `EntitySpec.pos` 一个，但旁边挂着两个人抄常数（`roi`、`view`）与一个会红给你的测试；这类「改了不会报错、只会静默搜错窗」的常数正是泛化债。
+
+做法（全部在 `scripts/run_general_task.py`）：
+
+- `TaskSpec` **删掉** `roi` 与 `view` 字段（结构上不可能再手抄）；`view_zoom` 保留。
+- 新增 `_footprint(kind, water)`：某资产在桌面内的外半宽（杯 = `max(CUP_R_OUT, fill_radius + radius)`，碗 = `BOWL_R_OUT`，其余 = 原厂方块 0.028）。
+- 新增 `_layout(spec) -> (roi, view)`：roi = 所有 props footprint 的并集向外扩 `_ROI_MARGIN`；view = bbox 中心 + `(POUR_Z - 0.10)` 高。
+- 新增 `_blob_clashes(spec)`：两两 footprint 重叠则报字符串（**只警告不拒绝**，因为深度上分得开的重叠是合法的）。
+- 新增 `BOWL_R_OUT = 0.075`（镜像 `make_bowl` 的 `r_out`，有 `mirror drifted` 断言）与 `_ROI_MARGIN = 0.035`。
+- 新增 CLI `--cup-pos X Y`：`dataclasses.replace` 改写 `target_slot` 那个实体的 `pos`，水球网格 / roi / view / 普查半径全部自动跟随；main 里打印 `search window ... viewport centre ...` 与冲突警告。
+- **数值影响**（默认杯 x=0.38）：roi 由手写的 `(0.300, 0.660, -0.100, 0.100)` 变为派生的 `(0.320, 0.670, -0.110, 0.110)`；视口中心 0.45 → 0.495（仍在杯碗之间）。两者都在等价类内（两边都有 ≥25 mm 余量、两 blob 不粘连）。
+- **新测试** `test_the_layout_is_derived_from_the_spawns`：不得切任一 prop（四周 ≥ 自身半径 + margin）、派生窗必须在 `workspace` 硬夹紧之内（否则打印的布局不是真正跑的布局）、中心跟随 props、近边界随杯动而远边界不随杯动（并集不是平移）、`_ROI_MARGIN` 不得低于手写窗在碗侧留的 25 mm、`BOWL_R_OUT` 与资产镜像。两个变异均已验证会红：margin 改成 0.004 → 红；view 中心写死 → 两个测试都红。
+- **倒水几何账**（平移杯子的真正约束，`mouth ≈ hand_x + 0.060·sin p + 0.100·cos p`，p≈1.7）：杯 0.38 → 就位后杯口在 0.442，而碗心 0.56 ⇒ **仍需 ~12 cm 横 carry**（run19 实测正是 carry 到 hand x=0.488）；0.42→7.8 cm、0.44→5.8 cm；0.47 开始报 overlap（10 mm）、0.52 重叠 60 mm 且跳过了接收盘中心。**建议可行域杯 x ∈ [0.42, 0.46]**：再远 carry 变短但手腕会横到碗（近缘 0.485）上方。
+
+### 质量门基线（本窗口末）
+
+插件 **142 passed**（+5：爪线轴回归、seat 可达、倾斜保 latch、保持闭合≠合爪、视口 framing ×2）；根仓 ruff/mypy 全过；`eval_notes` = **8164/8192**（超限会在构造期即崩，改提示词后必须复测：`sys.path.insert(0,'tests'); import test_rgbd_perception as T; R=T._exec_runner_geometry(); len(R._base_notes(R.TASKS['pour']))`）。
+
+### 命令
+
+- 实跑：`cd /media/li/1/inspect_robots/inspect-robots/plugins/inspect-robots-isaacsim && source ../../.env && ((printf '\n'; sleep 7200) | /media/li/1/isaac6_env/bin/python scripts/run_general_task.py --task pour > /tmp/pour_runNN.log 2>&1 &)`（单 run ≈ 11 min）
+- 质量门：`env -u PYTHONPATH -u ROS_DISTRO -u AMENT_PREFIX_PATH -u CMAKE_PREFIX_PATH <repo>/.venv/bin/python -m ruff format . && ... -m ruff check . && ... -m pytest -q`
+- 抽帧：`env -u LD_LIBRARY_PATH -u LD_PRELOAD /usr/bin/ffmpeg -loglevel error -ss <step/30> -i logs/pour_run.mp4 -frames:v 1 -y out.png`
+- 爪轴探针：`cd /media/li/1/inspect_robots/.screenshots/.tmp && /media/li/1/isaac6_env/bin/python jaw_axis.py`
+- 布局派生探针（无需 GPU，秒级）：`env -u PYTHONPATH <repo>/.venv/bin/python .screenshots/.tmp/layout_demo.py`（复用 `test_rgbd_perception._exec_runner_geometry()` 的 AST 切片）
+- 改杯子位置：`--cup-pos 0.44`（或改 `EntitySpec.pos`），**不需要**再动 roi / view / 任何门限
+
+### 新增工具坑
+
+- pxr：`UsdPhysics.Joint(prim)` 不收第二个 bool（用 `prim.IsA(UsdPhysics.PrismaticJoint)`）；`Gf.Rotation(Gf.Quatd(real, *imag)).TransformDir(v)`（无 `GetMatrix`）；`Gf.Matrix4d` 不收 `Quatf`；`BBoxCache.ComputeAlignedRange().GetMin()` 用下标不用 `GetX()`。
+- `ViewportCameraState` 不在 `omni.kit.viewport.utility.__all__` 里，要走子模块 `omni.kit.viewport.utility.camera_state`。
+- `test_rgbd_perception.py` 不 import pytest → 不能用 `pytest.approx`（F821），仓库风格禁 Yoda（SIM300），一律 `abs(a-b) < tol`。
+- Kit 视口相机默认在 ~10 m 外（不是 3 m），估距离用「物体像素占比 ÷ vfov」反推。
+- `_exec_runner_geometry()` 是 AST 切片：runner 里新增模块级函数/常数后，必须把名字加进它的 `wanted` 集合，否则测试报 AttributeError（不是 ImportError），看起来像「新函数没写」。它也不含 `argparse`，所以 CLI 行为无法在这套测试里直接跑。
+- 写派生量测试时，**不要把「物理上限」当断言**：水球实际只到 18+5=23 mm，比杯身 25 mm 窄，我断言「水比杯宽」直接红——`max()` 写法仍然正确（防未来调网格），但测试只能断「两者都被计入」。同理，导出余量的下限要绑定**历史实测窗**（手写窗在碗侧只留 25 mm），不是我心愿的「≥ 半宽」（那会把派生窗撑得比任何一次实测都宽）。
+
+
+

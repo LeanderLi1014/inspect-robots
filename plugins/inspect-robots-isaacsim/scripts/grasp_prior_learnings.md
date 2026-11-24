@@ -1,13 +1,15 @@
-# Franka red-cube grasp: prior learnings (physics-probe verified 2026-11-12/13)
+# Franka cube grasp: prior learnings (physics-probe verified 2026-11-12/13)
 
 Reference knowledge for the grasp procedure in eval_notes. Read the yaw rules
-before issuing your first yaw command.
+before issuing your first yaw command. The target cube (colour and scene
+entity) is bound by the run script; every rule below applies to whichever
+cube is targeted - all three blocks are the same size and physics.
 
 ## YAW ALIGNMENT (full classification rules)
 
 The cube spawns with a random yaw; jaws closing corner-to-corner (DIAGONAL)
-slip out on lift. Judge yaw by the OVERALL SHAPE of the red top face, NOT by
-the tilt of one edge - this is a low perspective camera: a 45-deg-rotated
+slip out on lift. Judge yaw by the OVERALL SHAPE of the target's top face, NOT
+by the tilt of one edge - this is a low perspective camera: a 45-deg-rotated
 cube's far edge looks almost horizontal and a single-edge tilt reads ~0 (the
 exact mistake of an earlier run).
 Classification:
@@ -52,7 +54,7 @@ contact and the cube rolls out of the pads on lift.
 
 ## THE GRIP DIAGNOSTIC THAT ACTUALLY WORKS: GAP vs CUBE WIDTH
 
-The red cube (scene entity ``cube_2``) spawns resting flat with its centre at
+The target cube spawns resting flat with its centre at
 z ~ 0.0203, so it is ~40.6 mm across. The pad gap is the two finger joints
 summed, ``|f1| + |f2|``:
 
@@ -89,7 +91,7 @@ and the verdict, so use it instead of re-deriving either from the image.
   112 steps; omitting unchanged dims is what makes 600 steps enough.
 - ``success_at_end`` is 0.0 by construction and always will be: the stock
   termination is ``mdp.cubes_stacked`` (cube_2 on cube_1 AND cube_3 on cube_2),
-  which a lift-only goal cannot satisfy. The graded goal is ``red_cube_lifted``:
+  which a lift-only goal cannot satisfy. The graded goal is ``cube_lifted``:
   cube z peaking and ending >= 0.10 with an unbroken grip over the last 10
   steps. Do not spend budget chasing the stacking metric.
 - Recovery discipline: the failed retry started with 161 steps left, combined

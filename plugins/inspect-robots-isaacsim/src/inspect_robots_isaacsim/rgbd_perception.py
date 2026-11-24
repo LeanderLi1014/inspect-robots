@@ -40,11 +40,14 @@ from dataclasses import dataclass
 import numpy as np
 import numpy.typing as npt
 
-# Red-cube segmentation thresholds. The stock stack scene holds one red, one
-# blue and one green cube, so red dominance alone separates the target; the
-# margins reject shadowed table pixels and the arm's grey/white links.
-_RED_MIN_CHANNEL = 50.0
-_RED_MARGIN = 25.0
+# Target-cube segmentation thresholds. The stock stack scene holds one red,
+# one blue and one green cube, so dominance of the target's own channel alone
+# separates it; the margins reject shadowed table pixels and the arm's
+# grey/white links.
+_MIN_CHANNEL = 50.0
+_MARGIN = 25.0
+#: Segmentation colour -> the RGB channel that must dominate.
+_COLOR_CHANNEL = {"red": 0, "green": 1, "blue": 2}
 # A cube spans ~75-80 px at 512x512 from the table camera (~6000 px). Reject a
 # mask that is a stray speck or has swallowed a large part of the frame.
 _MIN_AREA_FRAC = 2e-4
@@ -140,23 +143,32 @@ class CameraCalibration:
         return (ray * depth[..., np.newaxis]) @ self.rotation.T + self.translation
 
 
-def red_cube_mask(rgb: npt.NDArray[np.uint8]) -> npt.NDArray[np.bool_]:
-    """Boolean mask of the red cube in an ``(H, W, 3)`` uint8 frame.
+def cube_mask(rgb: npt.NDArray[np.uint8], color: str = "red") -> npt.NDArray[np.bool_]:
+    """Boolean mask of the ``color`` cube in an ``(H, W, 3)`` uint8 frame.
 
-    Red dominance with an absolute floor: the target must be bright enough to
-    not be a shadow, and clearly redder than both other channels. Vectorised so
-    it can run on every control step without a per-pixel Python loop. The
-    threshold alone also catches the cube's mirror image on the glossy table,
-    so the result is opened and reduced to its largest connected blob.
+    Dominance of the target's own channel with an absolute floor: the cube
+    must be bright enough to not be a shadow, and clearly stronger in that
+    channel than in both others. Vectorised so it can run on every control
+    step without a per-pixel Python loop. The threshold alone also catches
+    the cube's mirror image on the glossy table, so the result is opened and
+    reduced to its largest connected blob.
     """
+    if color not in _COLOR_CHANNEL:
+        raise ValueError(f"unsupported cube colour {color!r}; pick from {sorted(_COLOR_CHANNEL)}")
     arr = np.asarray(rgb)
     if arr.ndim != 3 or arr.shape[-1] < 3:
         raise ValueError(f"expected an (H, W, 3) RGB frame, got {arr.shape}")
-    r = arr[..., 0].astype(np.float64)
-    g = arr[..., 1].astype(np.float64)
-    b = arr[..., 2].astype(np.float64)
-    mask = (r > _RED_MIN_CHANNEL) & ((r - g) > _RED_MARGIN) & ((r - b) > _RED_MARGIN)
+    channels = [arr[..., i].astype(np.float64) for i in range(3)]
+    dominant = channels[_COLOR_CHANNEL[color]]
+    mask = dominant > _MIN_CHANNEL
+    for other in (c for i, c in enumerate(channels) if i != _COLOR_CHANNEL[color]):
+        mask &= (dominant - other) > _MARGIN
     return _largest_component(_open_mask(mask))
+
+
+def red_cube_mask(rgb: npt.NDArray[np.uint8]) -> npt.NDArray[np.bool_]:
+    """Back-compatible alias: the red cube's mask (see :func:`cube_mask`)."""
+    return cube_mask(rgb, "red")
 
 
 def _open_mask(mask: npt.NDArray[np.bool_]) -> npt.NDArray[np.bool_]:
@@ -175,12 +187,14 @@ def _open_mask(mask: npt.NDArray[np.bool_]) -> npt.NDArray[np.bool_]:
     return dilated
 
 
-def _largest_component(mask: npt.NDArray[np.bool_]) -> npt.NDArray[np.bool_]:
-    """Keep only the largest 8-connected blob of ``mask``.
+def _components(mask: npt.NDArray[np.bool_]) -> list[npt.NDArray[np.bool_]]:
+    """Split ``mask`` into its 8-connected blobs, largest pixel count first.
 
     Run-length union-find: each row's mask runs become nodes and runs in
     adjacent rows are unioned when they overlap. That is O(rows) work instead
     of a per-pixel flood fill, so it stays cheap enough for every control step.
+    Callers keep the top few components (multi-object scenes) or just the first
+    (the historic single-target behaviour).
     """
     height, width = mask.shape
     runs: list[tuple[int, int, int]] = []
@@ -200,7 +214,7 @@ def _largest_component(mask: npt.NDArray[np.bool_]) -> npt.NDArray[np.bool_]:
             row_runs[y].append(len(runs))
             runs.append((y, start, end))
     if not runs:
-        return mask
+        return [mask] if mask.any() else []
     parent = list(range(len(runs)))
 
     def find(index: int) -> int:
@@ -227,12 +241,23 @@ def _largest_component(mask: npt.NDArray[np.bool_]) -> npt.NDArray[np.bool_]:
     for index, (_, start, end) in enumerate(runs):
         root = find(index)
         sizes[root] = sizes.get(root, 0) + (end - start)
-    best = max(sizes, key=lambda root: sizes[root])
-    out = np.zeros_like(mask)
-    for index, (y, start, end) in enumerate(runs):
-        if find(index) == best:
-            out[y, start:end] = True
+    members: dict[int, list[int]] = {}
+    for index in range(len(runs)):
+        members.setdefault(find(index), []).append(index)
+    out: list[npt.NDArray[np.bool_]] = []
+    for root in sorted(sizes, key=lambda r: -sizes[r]):
+        comp = np.zeros_like(mask)
+        for index in members[root]:
+            y, start, end = runs[index]
+            comp[y, start:end] = True
+        out.append(comp)
     return out
+
+
+def _largest_component(mask: npt.NDArray[np.bool_]) -> npt.NDArray[np.bool_]:
+    """Keep only the largest 8-connected blob of ``mask``."""
+    components = _components(mask)
+    return components[0] if components else mask
 
 
 def _mask_points(mask: npt.NDArray[np.bool_]) -> npt.NDArray[np.float64]:
@@ -324,11 +349,17 @@ class RgbdPerception:
 
     ``calibration`` belongs to the camera that produced both arrays. The depth
     array must still be in metres (the embodiment keeps the raw values before
-    normalising them for display).
+    normalising them for display). ``color`` is the target cube's colour; it
+    selects the segmentation channel and names the cube in the readout lines.
     """
 
-    def __init__(self, calibration: CameraCalibration) -> None:
+    def __init__(self, calibration: CameraCalibration, color: str = "red") -> None:
+        if color not in _COLOR_CHANNEL:
+            raise ValueError(
+                f"unsupported cube colour {color!r}; pick from {sorted(_COLOR_CHANNEL)}"
+            )
         self.calibration = calibration
+        self.color = color
         #: Result of the most recent :meth:`estimate` call (``None`` on failure).
         #: The grasp governor reads the measured cube height from it.
         self.last_estimate: CubeEstimate | None = None
@@ -337,7 +368,7 @@ class RgbdPerception:
         self, rgb: npt.NDArray[np.uint8], depth: npt.NDArray[np.float64]
     ) -> CubeEstimate | None:
         """The cube fix, or ``None`` when segmentation or depth is unusable."""
-        mask = red_cube_mask(rgb)
+        mask = cube_mask(rgb, self.color)
         area = int(mask.sum())
         total = int(mask.size)
         if total == 0 or not (_MIN_AREA_FRAC * total <= area <= _MAX_AREA_FRAC * total):
@@ -451,11 +482,11 @@ class RgbdPerception:
             estimate = None
         if estimate is None:
             return [
-                "depth: red cube NOT DETECTED in the RGB-D view (colour mask or depth "
-                "unusable); fall back to your image estimate and re-check at hover"
+                f"depth: {self.color} cube NOT DETECTED in the RGB-D view (colour mask or "
+                "depth unusable); fall back to your image estimate and re-check at hover"
             ]
         return [
-            f"depth: red cube x={estimate.x:.3f} y={estimate.y:.3f} z={estimate.z:.3f} "
+            f"depth: {self.color} cube x={estimate.x:.3f} y={estimate.y:.3f} z={estimate.z:.3f} "
             f"yaw={estimate.yaw:+.3f} rad (RGB-D derived, base frame), "
             f"camera range {estimate.range_m:.3f} m, mask {estimate.area_px} px"
             + ("" if estimate.source == "top_face" else " [silhouette fallback: ~1 cm bias]")

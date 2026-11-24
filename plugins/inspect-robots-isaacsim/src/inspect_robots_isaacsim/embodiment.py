@@ -35,7 +35,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -87,15 +87,24 @@ _FRANKA_GRIPPER_OPEN = 0.04
 _GRIPPER_CLOSE_THRESHOLD = 0.5
 
 # eef_abs mode: workspace bounds for the commanded end-effector point [x, y, z]
-# in metres (robot-base frame), the grasp yaw about world +z in radians, plus
-# the binary gripper open fraction. The yaw dim lets the policy rotate the jaws
-# to match the cube's in-image orientation; a frozen world-axis jaw direction
-# grasps a yawed cube across its diagonal and slips on lift.
+# in metres (robot-base frame), the grasp yaw about world +z in radians, the
+# grasp pitch about world +y in radians, plus the binary gripper open fraction.
+# The yaw dim lets the policy rotate the jaws to match the cube's in-image
+# orientation; a frozen world-axis jaw direction grasps a yawed cube across its
+# diagonal and slips on lift. The pitch dim tilts the held object: pitch > 0
+# rotates the hand's down-axis toward world -x (the arm side). A cup's mouth
+# faces the hand's UP axis, i.e. the other way, so a positive pitch empties it
+# toward world +x - the receiver must sit at LARGER x than the pour point.
+# Getting this backwards put the bowl arm-ward in three dead pour runs.
 _EEF_WORKSPACE_LIMITS: tuple[tuple[float, float], ...] = (
     (0.15, 0.75),  # x: reach in front of the arm
     (-0.45, 0.45),  # y: lateral sweep over the table
     (0.0, 0.6),  # z: table top to well above the workspace
     (-np.pi / 2, np.pi / 2),  # yaw: jaw rotation about world +z (rad)
+    # pitch: tilt about world +y (rad); 0 = upright top-down. The ceiling is past
+    # 180 deg on purpose: rigid contents (a cup of balls) only leave once the
+    # mouth points BELOW horizontal, and the readback trails the command by ~0.15.
+    (0.0, 2.2),
 )
 # Per-control-step change caps (m / rad / fraction) for the eef dims. These decide how
 # many env steps one move_to interpolation plays, and must be SMALL enough that
@@ -107,7 +116,7 @@ _EEF_WORKSPACE_LIMITS: tuple[tuple[float, float], ...] = (
 # cap (the first attempt) made moves play in 1-5 steps and the readback lag the
 # setpoint by several cm, which sent the LLM into a "re-command -> re-lag" loop.
 # A full gripper open/close sweep needs ~80 steps.
-_EEF_MAX_STEP = (0.003, 0.003, 0.002, 0.05, 0.0125)
+_EEF_MAX_STEP = (0.003, 0.003, 0.002, 0.05, 0.05, 0.0125)
 # Stack Franka tasks observe ``eef_pos`` at an ``ee_frame`` offset from the
 # ``panda_hand`` body the IK action term commands (stack_env_cfg: hand + a
 # [0, 0, 0.1034] offset in the hand frame). eef_abs mode holds the hand at a
@@ -281,7 +290,7 @@ def _default_state_fields(num_arm_joints: int) -> tuple[StateField, ...]:
 def _eef_state_fields() -> tuple[StateField, ...]:
     """Proprioception for eef_abs mode: one combined reference field.
 
-    ``eef`` mirrors the action layout ``[x, y, z, yaw, gripper_fraction]`` and is
+    ``eef`` mirrors the action layout ``[x, y, z, yaw, pitch, gripper_fraction]`` and is
     the single shape-matching field the agent policy's ``move_to`` tool locates.
     The raw finger pair stays available as ``gripper`` for grasp verification.
     There is deliberately no ``eef_quat``: orientation is controller-held (top
@@ -297,7 +306,7 @@ def _eef_state_fields() -> tuple[StateField, ...]:
         return CANONICAL_STATE_UNITS.get(key, "")
 
     return (
-        StateField("eef", (5,), unit("eef_pos")),
+        StateField("eef", (6,), unit("eef_pos")),
         StateField("gripper", (1,), unit("gripper")),
     )
 
@@ -348,6 +357,16 @@ class IsaacSimEmbodiment:
         ``step()`` and encoded to ``camera_video_out`` (an MP4) on ``close()``.
         This records the pure camera view at full frame, independent of any GUI
         window, so it works headless too and never captures window chrome.
+    viewport_view / viewport_zoom:
+        Framing for the human-facing Kit viewport (the GUI window and
+        ``video_out``; never a policy sensor). Isaac opens that camera ~10 m up
+        the world diagonal, so the whole table is a speck and every global view
+        has to be zoomed by hand. ``viewport_view`` is the world point to centre
+        on and ``viewport_zoom`` the factor by which the eye-to-target distance
+        shrinks (0.3 = three times closer); the camera's own direction is
+        preserved, so the angle the user left it at survives and only the
+        distance and the centre change. ``viewport_view=None`` (default) keeps
+        Isaac's framing untouched.
     """
 
     def __init__(
@@ -372,15 +391,27 @@ class IsaacSimEmbodiment:
         supported_target_kinds: Sequence[str] = (),
         record_video: bool = False,
         video_out: str = "logs/isaac_run.mp4",
+        episode_length_s: float = 40.0,
         video_fps: int = 15,
         record_camera: bool = False,
         camera_video_out: str = "logs/cam_run.mp4",
         camera_record_name: str | None = None,
+        viewport_view: tuple[float, float, float] | None = None,
+        viewport_zoom: float = 0.3,
+        servo_skill: bool = False,
+        perception_mode: str = "cube",
+        servo_roi: tuple[float, float, float, float] | None = None,
+        servo_workspace: tuple[float, float, float, float] | None = None,
+        servo_table_z: float = 0.0,
+        servo_z_max: float | None = None,
+        scene_hook: Callable[[Any], None] | None = None,
     ) -> None:
         if num_arm_joints < 1:
             raise ValueError("num_arm_joints must be >= 1")
         if action_mode not in ("joint_pos", "eef_abs"):
             raise ValueError(f"action_mode must be 'joint_pos' or 'eef_abs', got {action_mode!r}")
+        if perception_mode not in ("cube", "object"):
+            raise ValueError(f"perception_mode must be 'cube' or 'object', got {perception_mode!r}")
 
         self.task_id = task_id
         self.num_arm_joints = num_arm_joints
@@ -401,7 +432,15 @@ class IsaacSimEmbodiment:
         self._record_video = record_video
         self._video_out = video_out
         self._video_fps = max(1, int(video_fps))
+        self._episode_length_s = max(5.0, float(episode_length_s))
         self._viewport: Any | None = None
+        # Viewport framing, applied once the viewport exists (see _apply_viewport_view).
+        self._viewport_view = (
+            None if viewport_view is None else tuple(float(v) for v in viewport_view)
+        )
+        self._viewport_zoom = min(1.0, max(0.02, float(viewport_zoom)))
+        self._view_applied = False
+        self._view_tries = 0
         self._frames_dir: Path | None = None
         self._frame_index = 0  # counts every env step
         self._capture_count = 0  # counts only captured frames (for sequential filenames)
@@ -423,6 +462,44 @@ class IsaacSimEmbodiment:
         # fixed, so its calibration is read once and reused.
         self._last_depth: dict[str, np.ndarray] = {}
         self._rgbd: Any | None = None
+        # Target cube colour for the RGB-D segmentation and readout text. The
+        # plain adapter defaults to the stock scene's red block; a subclass
+        # (GovernedEmbodiment) sets it from its target_cube before the first
+        # observation builds the perception object.
+        self.cube_color = "red"
+        # Optional visual-servo grasp skill (general-grasp direction). Off by
+        # default so the cube runs are unchanged; when on, contribute_tools
+        # exposes a ``servo_grasp`` tool the LLM can call. The perception/skill
+        # objects are built lazily on the first call, once calibration is up.
+        self._servo_skill = servo_skill
+        self._servo_perception: Any | None = None
+        self._servo_skill_obj: Any | None = None
+        # General-grasp perception: "cube" keeps the colour-specialised RGB-D
+        # readout (default, cube runs unchanged); "object" swaps in the depth-
+        # foreground ObjectPerception. servo_roi / servo_table_z narrow that
+        # foreground to the object area and away from the arm. scene_hook is an
+        # optional env_cfg customiser (e.g. swap a cube for a mug) applied before
+        # the env is built; None leaves the stock task scene untouched.
+        self._perception_mode = perception_mode
+        self._servo_roi = servo_roi
+        # Hard reachability bound for the model-facing ``set_roi`` tool: the
+        # search window may move but never outside this rectangle (the arm could
+        # not reach a target there anyway). ``None`` leaves ``set_roi`` unbounded
+        # within the frame. This keeps the physical guardrail in code while the
+        # *where to look* decision is the model's.
+        self._servo_workspace = servo_workspace
+        self._servo_table_z = servo_table_z
+        # Upper height cut for the same foreground: the wrist and arm column are
+        # tall, non-object foreground, and in a top-down view they weld every
+        # object behind them into one oversized blob. Ignoring anything above
+        # ``servo_z_max`` removes the arm from the enumeration without touching
+        # the short props on the table. ``None`` keeps the historic behaviour.
+        self._servo_z_max = servo_z_max
+        self._scene_hook = scene_hook
+        # Extra sensing producers (grasp networks, VLA experts) registered via
+        # :meth:`add_sensing_extension`; each contributes descriptive lines to
+        # the object-mode readout without touching this module's perception.
+        self._sensing_extensions: list[Any] = []
 
         camera_specs = tuple(CameraSpec(c[0], c[1], c[2], *(c[3:] or (3,))) for c in cameras)
         # Rendering is off by default in headless Isaac Sim, so tasks that own a
@@ -443,7 +520,7 @@ class IsaacSimEmbodiment:
             action_high = np.asarray(
                 [hi for _, hi in _EEF_WORKSPACE_LIMITS] + [1.0], dtype=np.float32
             )
-            dim_labels = ("x", "y", "z", "yaw", "gripper")
+            dim_labels = ("x", "y", "z", "yaw", "pitch", "gripper")
             semantics = ActionSemantics(
                 control_mode="eef_abs_pose",
                 rotation_repr="none",
@@ -503,6 +580,10 @@ class IsaacSimEmbodiment:
         # eef_abs mode: hand orientation (wxyz) frozen at reset so every IK
         # command holds the same fixed orientation.
         self._fixed_quat: np.ndarray | None = None
+        # eef_abs mode: the gripper open fraction last COMMANDED (None until the
+        # first step). The state slot echoes this rather than the measured finger
+        # opening; see ``_eef_state``.
+        self._grip_setpoint: float | None = None
 
     # ------------------------------------------------------------------ #
     # Lazy Isaac bring-up (app launch and env creation are separable so the
@@ -565,10 +646,13 @@ class IsaacSimEmbodiment:
         # is Isaac Lab's own task-id -> config resolution.
         env_cfg = parse_env_cfg(self.task_id, device=self.device, num_envs=1)
         self._localize_ground_plane(env_cfg)
+        if self._scene_hook is not None:
+            self._scene_hook(env_cfg)
         # The stack task times out at 30 s = 600 control steps, which silently
         # truncates the 800-step budget the agent prompt promises (observed
-        # 2026-11-12: episode ended at 600 mid-retry). 40 s = 800 steps @20 Hz.
-        env_cfg.episode_length_s = 40.0
+        # 2026-11-12: episode ended at 600 mid-retry). 40 s = 800 steps @20 Hz
+        # by default; longer procedures (a pour run) raise episode_length_s.
+        env_cfg.episode_length_s = self._episode_length_s
         if self.headless:
             _disable_debug_vis(env_cfg)
         _request_named_obs_terms(env_cfg, self.obs_group)
@@ -720,13 +804,15 @@ class IsaacSimEmbodiment:
     # Viewport video recording (方案A): capture the rendered 3D scene from
     # the active Kit viewport, not the OS window, so the MP4 has no chrome.
     # ------------------------------------------------------------------ #
-    def _ensure_viewport(self) -> None:
+    def _ensure_viewport(self, warn: bool = True) -> None:
         """Grab the active Kit viewport once recording starts.
 
         The viewport may not exist the instant the env is created (the Kit UI
         finishes initializing after the first few app updates), so this is
         called lazily from ``_capture_frame`` rather than from ``_ensure_env``.
         If no viewport is ever found, recording is skipped with a warning.
+        ``warn=False`` is for the framing path, which is a nicety and must not
+        announce itself as a recording failure on a headless run.
         """
         if self._viewport is not None:
             return
@@ -738,11 +824,63 @@ class IsaacSimEmbodiment:
             logger.warning("could not access the viewport utility (%s); skipping recording", exc)
             self._viewport = None
         if self._viewport is None and not getattr(self, "_warned_no_viewport", False):
-            self._warned_no_viewport = True
-            logger.warning(
-                "no active viewport found; video recording is disabled. "
-                "Run with headless=False (and visualizer='kit') for a viewport."
-            )
+            if warn:
+                self._warned_no_viewport = True
+                logger.warning(
+                    "no active viewport found; video recording is disabled. "
+                    "Run with headless=False (and visualizer='kit') for a viewport."
+                )
+            return
+        self._apply_viewport_view()
+
+    def _apply_viewport_view(self) -> None:
+        """Dolly the Kit viewport camera in toward the action, keeping its angle.
+
+        Isaac's startup viewport sits ~10 m out along the world diagonal, which
+        puts the whole table and arm inside a tenth of the frame - so the global
+        view (the GUI, and therefore ``video_out`` too) needs a manual zoom on
+        every single run. This reads where that camera already is, and puts it
+        back on the same sight line at ``viewport_zoom`` of the distance, looking
+        at ``viewport_view`` instead of the world origin. Nothing about the
+        direction is invented, so a view the user nudged by hand survives.
+
+        Only the GUI camera is touched; the task's USD sensors are separate
+        prims, so no observation, and no policy input, can change here. Failure
+        is a shrug: the run keeps Isaac's own framing.
+        """
+        if self._view_applied or self._viewport_view is None or self._viewport is None:
+            return
+        if self._view_tries >= 3:
+            self._viewport_view = None
+            return
+        self._view_tries += 1
+        try:
+            from omni.kit.viewport.utility.camera_state import ViewportCameraState
+            from pxr import Gf
+        except Exception as exc:  # pragma: no cover - Isaac-only path
+            logger.warning("viewport camera state is unreachable (%s); keeping Isaac's view", exc)
+            self._viewport_view = None
+            return
+        try:
+            state = ViewportCameraState(viewport=self._viewport)
+            centre = Gf.Vec3d(*self._viewport_view)
+            eye = Gf.Vec3d(state.position_world)
+            target = Gf.Vec3d(state.target_world)
+            offset = (eye - target) * self._viewport_zoom
+            if offset.GetLength() < 1e-6:  # an orthographic / parked camera
+                raise ValueError(f"degenerate viewport sight line: eye={eye}, target={target}")
+            state.set_position_world(centre + offset, rotate=True)
+            state.set_target_world(centre, rotate=True)
+        except Exception as exc:  # pragma: no cover - Isaac-only path
+            logger.warning("could not reframe the viewport (%s); keeping Isaac's view", exc)
+            return
+        self._view_applied = True
+        logger.info(
+            "viewport framed on %s at %.2f m (was %.2f m)",
+            tuple(self._viewport_view),
+            offset.GetLength(),
+            (eye - target).GetLength(),
+        )
 
     def _capture_frame(self) -> None:
         """Schedule one viewport capture every ``_capture_interval`` steps.
@@ -834,47 +972,21 @@ class IsaacSimEmbodiment:
                     self._app.update()
             except Exception:  # pragma: no cover - Isaac-only path
                 pass
-        frames = sorted(frames_dir.glob("frame_*.png"))
-        if not frames:
-            logger.warning("no viewport frames were captured; skipping video encoding")
-            shutil.rmtree(frames_dir, ignore_errors=True)
-            self._frames_dir = None
-            return
-        if shutil.which("ffmpeg") is None:
-            logger.warning(
-                "ffmpeg is not installed; keeping %d raw frames in %s",
-                len(frames),
-                frames_dir,
-            )
-            self._frames_dir = None
-            return
-        out = Path(self._video_out)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        result = subprocess.run(
-            [
-                "ffmpeg",
-                "-loglevel",
-                "error",
-                "-y",
-                "-framerate",
-                str(self._video_fps),
-                "-i",
-                str(frames_dir / "frame_%06d.png"),
-                "-c:v",
-                "libx264",
-                "-pix_fmt",
-                "yuv420p",
-                "-crf",
-                "23",
-                str(out),
-            ],
-            check=False,
+        # Encode via the same robust helper as the camera video: it runs the
+        # system ffmpeg by absolute path with a clean dynamic-linker environment
+        # (Isaac rewrites LD_LIBRARY_PATH/PATH in-process, which otherwise makes
+        # `shutil.which("ffmpeg")` resolve to a build lacking libx264/crf).
+        ok, count = _encode_frames(frames_dir, self._video_out, self._video_fps)
+        print(
+            f"[video] finalize viewport: ok={ok} count={count} out={self._video_out}",
+            flush=True,
         )
-        if result.returncode != 0:
-            logger.warning("ffmpeg failed; raw frames kept in %s", frames_dir)
+        if ok:
+            logger.info("viewport video written to %s", self._video_out)
+        elif count == 0:
+            logger.warning("no viewport frames were captured; skipping video encoding")
         else:
-            shutil.rmtree(frames_dir, ignore_errors=True)
-            logger.info("viewport video written to %s", out)
+            logger.warning("failed to encode %d viewport frames to %s", count, self._video_out)
         self._frames_dir = None
 
     def _finalize_camera_video(self) -> None:
@@ -903,6 +1015,7 @@ class IsaacSimEmbodiment:
         env = self._ensure_env()
         obs, _info = env.reset(seed=seed)
         self._capture_fixed_orientation(obs)
+        self._grip_setpoint = None  # no command yet: fall back to the measured pads
         return self._to_observation(obs, scene.instruction)
 
     def step(self, action: Action) -> StepResult:
@@ -912,7 +1025,7 @@ class IsaacSimEmbodiment:
         assert torch is not None  # set alongside _env
         data = np.array(action.data, dtype=np.float32, copy=True)
         if self._action_mode == "eef_abs":
-            # [x, y, z, yaw, grip] -> the 8-D Isaac vector: hand pose (with the
+            # [x, y, z, yaw, pitch, grip] -> the 8-D Isaac vector: hand pose (with the
             # ee_frame offset compensated under the frozen orientation) + the
             # binary gripper command.
             data = self._expand_eef_action(data)
@@ -931,6 +1044,11 @@ class IsaacSimEmbodiment:
         # Kit's render API is touched from the same thread that steps physics.
         if self._record_video:
             self._capture_frame()
+        elif self._viewport_view is not None and not self._view_applied:
+            # Framing without recording: someone is watching the window itself.
+            # The viewport only appears once the Kit UI is up, so this retries
+            # from the step loop instead of failing at construction.
+            self._ensure_viewport(warn=False)
         # Camera capture reads the task's rendered camera image straight out of
         # the observation dict, so it works headless (no viewport to grab).
         if self._record_camera:
@@ -1042,7 +1160,7 @@ class IsaacSimEmbodiment:
                     # joint_pos carries the gripper as its final dim; assemble it
                     # from the arm joints plus a normalized gripper reading.
                     state[field.key] = self._joint_state(group, key)
-                elif field.key == "eef" and field.shape == (5,):
+                elif field.key == "eef" and field.shape == (6,):
                     # eef mirrors the eef_abs action layout: true Cartesian
                     # x/y/z, the grasp yaw, plus the normalized gripper fraction.
                     state[field.key] = self._eef_state(group)
@@ -1125,11 +1243,42 @@ class IsaacSimEmbodiment:
                 calibration = self._camera_calibration(source, spec.width, spec.height)
                 if calibration is None:
                     return []
-                from inspect_robots_isaacsim.rgbd_perception import RgbdPerception
+                if self._perception_mode == "object":
+                    from inspect_robots_isaacsim.object_perception import ObjectPerception
 
-                self._rgbd = RgbdPerception(calibration)
+                    self._rgbd = ObjectPerception(
+                        calibration,
+                        table_z=self._servo_table_z,
+                        roi=self._servo_roi,
+                        z_max=self._servo_z_max,
+                    )
+                else:
+                    from inspect_robots_isaacsim.rgbd_perception import RgbdPerception
+
+                    self._rgbd = RgbdPerception(calibration, color=self.cube_color)
+            if self._perception_mode == "object":
+                lines = self._rgbd.lines(depth, rgb)
+                return [*lines, *self._extension_lines(depth, rgb)]
             return self._rgbd.lines(rgb, depth)
         return []
+
+    def _extension_lines(self, depth: np.ndarray, rgb: np.ndarray | None) -> list[str]:
+        """Append registered plugins' sensing lines to the object readout.
+
+        Each extension follows the :class:`SensingExtension` contract (purely
+        descriptive ``name: field=value | provenance`` lines). A misbehaving
+        plugin is isolated: its failure drops only its own channel, never the
+        built-in object/handle readout or the run.
+        """
+        extra: list[str] = []
+        for ext in self._sensing_extensions:
+            try:
+                extra.extend(ext.contribute_sensing(depth, rgb, self._rgbd))
+            except Exception as exc:  # a plugin must never kill a run
+                if not getattr(self, "_warned_sensing", False):
+                    self._warned_sensing = True
+                    logger.warning("sensing extension failed (%r); dropped", exc)
+        return extra
 
     @property
     def last_cube_estimate(self) -> Any | None:
@@ -1140,6 +1289,153 @@ class IsaacSimEmbodiment:
         from the spawn pose.
         """
         return self._rgbd.last_estimate if self._rgbd is not None else None
+
+    @property
+    def last_handle_estimate(self) -> Any | None:
+        """The latest perceived handle (``HandleEstimate``), or ``None``.
+
+        Only object perception populates it; the colour-segmentation path has no
+        affordance extraction, so this reads ``None`` there. The mug run feeds
+        the perceived pinch thickness to the grasp governor instead of trusting
+        an offline-measured constant.
+        """
+        return getattr(self._rgbd, "last_handle", None) if self._rgbd is not None else None
+
+    @property
+    def last_blobs(self) -> list[Any]:
+        """Every foreground blob of the latest fix (largest first), or ``[]``.
+
+        The enumerated scene the multi-blob readout is built from; empty for the
+        colour-segmentation path, which reports a single target.
+        """
+        return list(getattr(self._rgbd, "last_blobs", ())) if self._rgbd is not None else []
+
+    def add_sensing_extension(self, extension: Any) -> None:
+        """Register a plugin that appends descriptive sensing lines each frame.
+
+        The sensing-side twin of :meth:`contribute_tools`: a grasp network or VLA
+        expert hands over an object implementing ``contribute_sensing(depth, rgb,
+        context) -> list[str]`` (the :class:`SensingExtension` contract) and the
+        LLM starts reading its channel with no change to this module or the
+        decision flow. Object-mode only (the readout that enumerates the scene).
+        """
+        self._sensing_extensions.append(extension)
+
+    def set_search_roi(
+        self, window: tuple[float, float, float, float]
+    ) -> tuple[float, float, float, float] | None:
+        """Clamp a requested search window into the workspace and apply it live.
+
+        The physical half of the ``set_roi`` contract: the model decides *where to
+        look*, this bounds that decision by what the arm can reach and pushes the
+        window onto whichever perception objects exist (and ``_servo_roi`` so a
+        later lazy build inherits it). Returns the applied ``(x_min, x_max, y_min,
+        y_max)``, or ``None`` when clamping collapses the window to nothing.
+        """
+        x_min, x_max, y_min, y_max = (float(v) for v in window)
+        if x_min > x_max:
+            x_min, x_max = x_max, x_min
+        if y_min > y_max:
+            y_min, y_max = y_max, y_min
+        workspace = self._servo_workspace
+        if workspace is not None:
+            wx0, wx1, wy0, wy1 = workspace
+            x_min, x_max = max(x_min, wx0), min(x_max, wx1)
+            y_min, y_max = max(y_min, wy0), min(y_max, wy1)
+        if x_min >= x_max or y_min >= y_max:
+            return None
+        applied = (x_min, x_max, y_min, y_max)
+        self._servo_roi = applied
+        for perception in (self._rgbd, self._servo_perception):
+            if perception is not None and hasattr(perception, "roi"):
+                perception.roi = applied
+        return applied
+
+    def contribute_tools(self, action_space: Any) -> Any:
+        """Expose the visual-servo grasp skill as a contributed tool (opt-in).
+
+        Duck-typed hook consumed by ``eval._bind_contributed_tools``. Returns an
+        empty library unless ``servo_skill=True`` and the action mode is absolute
+        eef (the servo commands absolute poses), so the default cube runs see no
+        new tools. The tool's ``run`` is a closure over this embodiment's metric
+        depth buffer and calibration, which the display-normalised observation
+        image does not carry.
+        """
+        from inspect_robots.tools import ToolLibrary, ToolResult
+
+        if not self._servo_skill or self._action_mode != "eef_abs":
+            return ToolLibrary()
+
+        from inspect_robots_isaacsim.grasp_skill import (
+            ServoGraspSkill,
+            servo_grasp_tool,
+            set_roi_tool,
+        )
+        from inspect_robots_isaacsim.object_perception import ObjectPerception
+
+        def run(args: dict[str, Any], observation: Any) -> Any:
+            for name, (source, _near, _far) in _DEPTH_STREAMS.items():
+                depth = self._last_depth.get(name)
+                if depth is None:
+                    continue
+                if self._servo_skill_obj is None:
+                    spec = next(
+                        (c for c in self.info.observation_space.cameras if c.name == source),
+                        None,
+                    )
+                    if spec is None:
+                        return ToolResult(error="servo_grasp: camera spec unavailable")
+                    calibration = self._camera_calibration(source, spec.width, spec.height)
+                    if calibration is None:
+                        return ToolResult(error="servo_grasp: camera calibration unavailable")
+                    self._servo_perception = ObjectPerception(
+                        calibration,
+                        table_z=self._servo_table_z,
+                        roi=self._servo_roi,
+                        z_max=self._servo_z_max,
+                    )
+                    self._servo_skill_obj = ServoGraspSkill(self._servo_perception)
+                eef = observation.state.get("eef")
+                if eef is None:
+                    return ToolResult(error="servo_grasp: no eef state in the observation")
+                grasp_yaw = args.get("grasp_yaw")
+                return self._servo_skill_obj.align_burst(
+                    depth,
+                    np.asarray(eef, dtype=np.float64),
+                    args.get("grasp_height"),
+                    grasp_offset=(
+                        float(args.get("grasp_offset_x") or 0.0),
+                        float(args.get("grasp_offset_y") or 0.0),
+                    ),
+                    grasp_yaw=None if grasp_yaw is None else float(grasp_yaw),
+                    blob=int(args.get("blob") or 0),
+                )
+            return ToolResult(error="servo_grasp: no metric depth available yet")
+
+        def set_roi_run(args: dict[str, Any], observation: Any) -> Any:
+            try:
+                window = (
+                    float(args["x_min"]),
+                    float(args["x_max"]),
+                    float(args["y_min"]),
+                    float(args["y_max"]),
+                )
+            except (KeyError, TypeError, ValueError) as exc:
+                return ToolResult(error=f"set_roi: need numeric x_min/x_max/y_min/y_max ({exc!r})")
+            applied = self.set_search_roi(window)
+            if applied is None:
+                bound = "the reachable workspace" if self._servo_workspace else "the frame"
+                return ToolResult(
+                    error=f"set_roi: {window} collapses outside {bound}; widen or re-centre it"
+                )
+            return ToolResult(
+                note=(
+                    f"set_roi: search window -> x {applied[0]:.3f}-{applied[1]:.3f}, "
+                    f"y {applied[2]:.3f}-{applied[3]:.3f} m; re-read the object lines"
+                )
+            )
+
+        return ToolLibrary([servo_grasp_tool(run), set_roi_tool(set_roi_run)])
 
     def _joint_state(self, group: Any, key: str) -> np.ndarray:
         """Concatenate the arm joint positions with a normalized gripper fraction.
@@ -1163,13 +1459,16 @@ class IsaacSimEmbodiment:
         return np.concatenate([arm_part, grip_fraction.reshape(-1)])
 
     def _eef_state(self, group: Any) -> np.ndarray:
-        """Assemble the ``[x, y, z, yaw, gripper_fraction]`` readback for eef_abs.
+        """Assemble the ``[x, y, z, yaw, pitch, gripper_fraction]`` readback for eef_abs.
 
-        ``eef_pos`` is a true Cartesian point (no offset applied), the yaw is
-        recovered from ``eef_quat`` in the same about-world-+z convention as the
-        command, and the gripper fraction is normalized exactly like the
-        command's final dim, so the agent policy's move_to tool reads the current
-        absolute target in one vector with the same units as the command.
+        ``eef_pos`` is a true Cartesian point (no offset applied), yaw and pitch
+        are recovered from ``eef_quat`` in the same world-axis conventions as the
+        command (pitch tilts first, yaw is then de-tilted by it), and the gripper
+        fraction is normalized exactly like the command's final dim, so the agent
+        policy's move_to tool reads the current absolute target in one vector with
+        the same units as the command. The extractor returns the angles already in
+        the action's ``[yaw, pitch]`` slot order - the two are easy to transpose
+        and a swap silently makes every tilt look like a wrist spin.
         """
         eef_key = self.state_keys.get("eef_pos", "eef_pos")
         pos = _np(group[eef_key])
@@ -1183,16 +1482,26 @@ class IsaacSimEmbodiment:
             if quat.ndim >= 1 and quat.shape[0] == 1:  # drop num_envs axis
                 quat = quat[0]
             quat = np.asarray(quat, dtype=np.float64).reshape(-1)[:4]
-            yaw_part = np.array([_quat_yaw_xyzw(quat)], dtype=np.float64)
+            angles = _quat_yaw_pitch_xyzw(quat)
         else:
-            yaw_part = np.zeros(1, dtype=np.float64)
+            angles = np.zeros(2, dtype=np.float64)
 
         grip_key = self.state_keys.get("gripper", "gripper")
-        if isinstance(group, Mapping) and grip_key in group:
+        if self._action_mode == "eef_abs" and self._grip_setpoint is not None:
+            # The gripper slot is a SETPOINT, not a measurement. Isaac's gripper
+            # action is binary, so a held object narrower than the jaw span leaves
+            # the pads stopped at its width forever: reporting the measured gap
+            # (0.70 for the 56 mm demo cup while commanding a full close) made
+            # move_to interpolate DOWN from it, so every step of an ordinary
+            # translation read as an open attempt and the governor's latch refused
+            # the lift. The real finger travel stays visible in the ``gripper``
+            # field and in the grasp-sensor line.
+            grip_fraction = np.array([self._grip_setpoint], dtype=np.float64)
+        elif isinstance(group, Mapping) and grip_key in group:
             grip_fraction = _gripper_fraction(group[grip_key])
         else:
             grip_fraction = np.zeros(1, dtype=np.float64)
-        return np.concatenate([pos_part, yaw_part, grip_fraction.reshape(-1)])
+        return np.concatenate([pos_part, angles, grip_fraction.reshape(-1)])
 
     def _capture_fixed_orientation(self, raw: Any) -> None:
         """Fix the eef_abs grasp orientation to a true vertical top-down pose.
@@ -1208,25 +1517,36 @@ class IsaacSimEmbodiment:
         self._fixed_quat = _EEF_TOP_DOWN_QUAT_XYZW.copy()
 
     def _expand_eef_action(self, data: np.ndarray) -> np.ndarray:
-        """Expand the 5-D ``[x, y, z, yaw, grip]`` command into Isaac's 8-D action.
+        """Expand the 6-D ``[x, y, z, yaw, pitch, grip]`` command into Isaac's 8-D action.
 
         Isaac's IK action term commands the ``panda_hand`` body, while the task
         observations report the ``ee_frame`` point (hand + a fixed hand-frame
         offset). Subtract that offset — rotated by the commanded orientation —
         from the commanded point so the *observed* eef converges to the commanded
         x/y/z. The orientation is the top-down grasp pose rotated about world +z
-        by the policy's ``yaw``, letting the jaws align to the cube's faces from
-        a vision estimate instead of freezing a world-axis jaw direction. The
-        trailing gripper fraction is mapped to Isaac's binary close/open in
-        step().
+        by the policy's ``yaw``, then about world +y by its ``pitch``: the yaw
+        lets the jaws align to the cube's faces, the pitch tilts a held object
+        (pouring). The trailing gripper fraction is mapped to Isaac's binary
+        close/open in step(). A legacy 5-D ``[x, y, z, yaw, grip]`` command is
+        still accepted and plays with pitch held at zero.
         """
         pos = np.asarray(data[:3], dtype=np.float64)
+        if len(data) >= 6:
+            yaw, pitch, grip = (
+                float(data[3]),
+                float(data[4]),
+                np.asarray(data[5:6], dtype=np.float64),
+            )
+        else:  # 5-D [x, y, z, yaw, grip]: no tilt dim (pre-pitch callers)
+            yaw, pitch, grip = float(data[3]), 0.0, np.asarray(data[4:5], dtype=np.float64)
+        # Remember the commanded opening: it, not the measured finger gap, is what
+        # the readback reports in the gripper slot (see ``_eef_state``).
+        self._grip_setpoint = float(grip[0])
         base = self._fixed_quat
         if base is None:  # step before reset cannot happen; stay safe anyway
             base = _EEF_TOP_DOWN_QUAT_XYZW
-        quat = _quat_mul_xyzw(_yaw_quat_xyzw(float(data[3])), base)
+        quat = _quat_mul_xyzw(_pitch_quat_xyzw(pitch), _quat_mul_xyzw(_yaw_quat_xyzw(yaw), base))
         hand_pos = pos - _quat_rotate_xyzw(quat, _EE_FRAME_HAND_OFFSET)
-        grip = np.asarray(data[4:5], dtype=np.float64)
         return np.concatenate([hand_pos, quat, grip]).astype(np.float32)
 
     def _read_success(self, info: Any, terminated: Any) -> bool:
@@ -1329,6 +1649,35 @@ def _yaw_quat_xyzw(yaw: float) -> np.ndarray:
     """Pure rotation about world +z by ``yaw`` radians, as (x, y, z, w)."""
     half = float(yaw) / 2.0
     return np.array([0.0, 0.0, np.sin(half), np.cos(half)], dtype=np.float64)
+
+
+def _pitch_quat_xyzw(pitch: float) -> np.ndarray:
+    """Pure rotation about world +y by ``pitch`` radians, as (x, y, z, w).
+
+    Positive pitch rotates the top-down hand's down axis toward world -x (the
+    arm side). A cup held in the jaws opens along the hand's UP axis, so the
+    same tilt empties it toward world +x, away from the robot: the receiving
+    bowl belongs at larger x than the pads, not smaller.
+    """
+    half = float(pitch) / 2.0
+    return np.array([0.0, np.sin(half), 0.0, np.cos(half)], dtype=np.float64)
+
+
+def _quat_yaw_pitch_xyzw(q: np.ndarray) -> np.ndarray:
+    """Recover ``(yaw, pitch)`` from a measured quat of the Ry(p) @ Rz(y) form.
+
+    The output order matches the ``eef_abs`` action/state layout ``[.., yaw,
+    pitch, grip]`` so callers can concatenate it straight in. ``pitch`` is read
+    off the hand +z axis' tilt toward world -x; ``yaw`` then comes from the hand
+    +y axis de-rotated by that pitch. At pitch == 0 this reduces exactly to
+    :func:`_quat_yaw_xyzw`.
+    """
+    z_axis = _quat_rotate_xyzw(q, np.array([0.0, 0.0, 1.0], dtype=np.float64))
+    pitch = float(np.arctan2(-z_axis[0], -z_axis[2]))
+    y_axis = _quat_rotate_xyzw(q, np.array([0.0, 1.0, 0.0], dtype=np.float64))
+    cp, sp = np.cos(pitch), np.sin(pitch)
+    vx = cp * float(y_axis[0]) - sp * float(y_axis[2])
+    return np.array([float(np.arctan2(vx, -float(y_axis[1]))), pitch], dtype=np.float64)
 
 
 def _quat_yaw_xyzw(q: np.ndarray) -> float:

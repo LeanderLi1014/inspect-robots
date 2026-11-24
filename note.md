@@ -15,4 +15,11 @@ source .env        # 提供 DEEPSEEK_API_KEY
 /media/li/1/isaac6_env/bin/python plugins/inspect-robots-isaacsim/scripts/view_assets.py
 
 
+-----------------------------
+cd /media/li/1/inspect_robots/inspect-robots/plugins/inspect-robots-isaacsim
+source /media/li/1/inspect_robots/inspect-robots/.env
+/media/li/1/isaac6_env/bin/python scripts/run_grasp_mug.py
 
+
+----------------------------
+cd /media/li/1/inspect_robots/inspect-robots/plugins/inspect-robots-isaacsim && source /media/li/1/inspect_robots/inspect-robots/.env && /media/li/1/isaac6_env/bin/python scripts/run_general_task.py --task pour
