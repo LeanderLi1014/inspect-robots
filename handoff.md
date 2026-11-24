@@ -1229,6 +1229,16 @@ cd /media/li/1/inspect_robots/inspect-robots && source .env
 - **新测试** `test_the_layout_is_derived_from_the_spawns`：不得切任一 prop（四周 ≥ 自身半径 + margin）、派生窗必须在 `workspace` 硬夹紧之内（否则打印的布局不是真正跑的布局）、中心跟随 props、近边界随杯动而远边界不随杯动（并集不是平移）、`_ROI_MARGIN` 不得低于手写窗在碗侧留的 25 mm、`BOWL_R_OUT` 与资产镜像。两个变异均已验证会红：margin 改成 0.004 → 红；view 中心写死 → 两个测试都红。
 - **倒水几何账**（平移杯子的真正约束，`mouth ≈ hand_x + 0.060·sin p + 0.100·cos p`，p≈1.7）：杯 0.38 → 就位后杯口在 0.442，而碗心 0.56 ⇒ **仍需 ~12 cm 横 carry**（run19 实测正是 carry 到 hand x=0.488）；0.42→7.8 cm、0.44→5.8 cm；0.47 开始报 overlap（10 mm）、0.52 重叠 60 mm 且跳过了接收盘中心。**建议可行域杯 x ∈ [0.42, 0.46]**：再远 carry 变短但手腕会横到碗（近缘 0.485）上方。
 
+### Git 现状（本窗口末）
+
+- **新分支 `pour_cup`** 已推到 `origin`（`git@github.com:LeanderLi1014/inspect-robots.git`）： commit `45a16dd`，“feat(isaacsim): general LLM task runner and cup-pour demo with a 6th pitch dim”，从 `grasp_red`（`81b92ae`）分出，**24 files / +6195 / −291**。上一分支 `grasp_red` 未动。PR 入口：https://github.com/LeanderLi1014/inspect-robots/pull/new/pour_cup
+- 首次入库：`run_general_task.py`、`general_assets.py`、`run_grasp_mug.py`、`make_mug_asset.py`、`object_perception.py`、`visual_servo.py`、`grasp_skill.py` 与三个对应测试；`generated_assets/*.usd`（共 13 KB）也入库了（可子进程重生成，存一份是为了可复现）。
+- **未入库**（有意）：`logs/`（.gitignore 第 222 行）——包括归档的 `logs/pour_run19.mp4`；`.env`（第 151 行）。
+- 按仓库约定补了 changelog 片段 `changelog.d/+isaacsim-pour-task.added.md`（`tests/test_changelog_fragments.py` 11 passed）。
+- 提交前质量门：插件 142 passed、根仓 ruff + mypy（109 files）、changelog 测试均绿。
+- 工具坑：`git checkout`/`git commit` 在本沙箱里报 `bwrap: setting up uid map: Permission denied`，需 `required_permissions=all`；提交信息用 `-F 文件`（多行 + 超 500 字符限制）。
+- `.screenshots/.tmp/layout_demo.py` 是 **仓外草稿**，不在 git 里；丢了按上一节的说明重建即可（它只复用 `_exec_runner_geometry()`）。
+
 ### 质量门基线（本窗口末）
 
 插件 **142 passed**（+5：爪线轴回归、seat 可达、倾斜保 latch、保持闭合≠合爪、视口 framing ×2）；根仓 ruff/mypy 全过；`eval_notes` = **8164/8192**（超限会在构造期即崩，改提示词后必须复测：`sys.path.insert(0,'tests'); import test_rgbd_perception as T; R=T._exec_runner_geometry(); len(R._base_notes(R.TASKS['pour']))`）。
