@@ -32,7 +32,19 @@ from inspect_robots import (
     StateSpec,
     StepResult,
 )
-from inspect_robots.embodiment import RESETTABLE, SELF_PACED
+from inspect_robots.embodiment import (
+    CAMERA_CALIBRATION,
+    CARTESIAN_CONTROL,
+    EEF_POSE_FEEDBACK,
+    GRASP_TOOLS,
+    METRIC_DEPTH,
+    RESETTABLE,
+    RGB,
+    SELF_PACED,
+    HealthCheck,
+    HealthReport,
+    Readiness,
+)
 from inspect_robots.spaces import CANONICAL_STATE_UNITS
 from inspect_robots_ros._client import RosbridgeClient, TopicSample
 from inspect_robots_ros._msgs import (
@@ -40,9 +52,12 @@ from inspect_robots_ros._msgs import (
     build_float64_multi_array,
     build_gripper_command,
     build_joint_trajectory,
+    build_pose_stamped,
     message_type,
+    parse_camera_info,
     parse_compressed_image,
     parse_joint_state,
+    parse_metric_depth,
     parse_pose_stamped,
 )
 
@@ -56,11 +71,15 @@ class _CameraConfig:
     topic: str
     height: int
     width: int
+    depth_topic: str | None = None
+    info_topic: str | None = None
 
 
 NumericList = str | int | float | Sequence[float]
 JointList = str | Sequence[str]
 CameraMap = Mapping[str, tuple[str, int, int]]
+TopicMap = Mapping[str, str]
+ExtrinsicsMap = Mapping[str, Sequence[float]]
 
 
 def _parse_joints(value: JointList | None) -> tuple[str, ...]:
@@ -158,6 +177,50 @@ def _validate_camera(name: str, topic: Any, height: Any, width: Any) -> _CameraC
     return _CameraConfig(topic=topic, height=height, width=width)
 
 
+def _parse_topics(
+    value: TopicMap | None, arg: str, cameras: Mapping[str, _CameraConfig]
+) -> dict[str, str]:
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{arg} must map RGB camera names to topic strings")
+    unknown = set(value) - set(cameras)
+    if unknown:
+        raise ValueError(f"{arg} names unknown cameras {sorted(unknown)}")
+    parsed: dict[str, str] = {}
+    for name, topic in value.items():
+        if not isinstance(topic, str) or not topic.strip():
+            raise ValueError(f"{arg}[{name!r}] must be a non-empty topic string")
+        parsed[name] = topic.strip()
+    return parsed
+
+
+def _parse_extrinsics(
+    value: ExtrinsicsMap | None, cameras: Mapping[str, _CameraConfig]
+) -> dict[str, np.ndarray]:
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise ValueError("camera_to_base must map camera names to [x,y,z,qw,qx,qy,qz]")
+    unknown = set(value) - set(cameras)
+    if unknown:
+        raise ValueError(f"camera_to_base names unknown cameras {sorted(unknown)}")
+    parsed: dict[str, np.ndarray] = {}
+    for name, raw in value.items():
+        try:
+            transform = np.asarray(raw, dtype=np.float64).reshape(-1)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"camera_to_base[{name!r}] must contain seven numbers") from exc
+        if transform.size != 7 or not np.all(np.isfinite(transform)):
+            raise ValueError(f"camera_to_base[{name!r}] must contain seven finite numbers")
+        if np.linalg.norm(transform[3:]) <= 1e-12:
+            raise ValueError(f"camera_to_base[{name!r}] quaternion must be non-zero")
+        normalized = transform.copy()
+        normalized[3:] /= np.linalg.norm(transform[3:])
+        parsed[name] = normalized
+    return parsed
+
+
 class RosEmbodiment(EmbodimentBase):
     """Drive a joint-position ROS arm through a rosbridge websocket connection."""
 
@@ -179,7 +242,19 @@ class RosEmbodiment(EmbodimentBase):
         gripper_high: float | None = None,
         gripper_closed_at: str = "low",
         eef_pose_topic: str | None = None,
+        cartesian_command_topic: str | None = None,
+        cartesian_frame: str = "base",
         cameras: CameraMap | str | None = None,
+        depth_topics: TopicMap | None = None,
+        camera_info_topics: TopicMap | None = None,
+        camera_to_base: ExtrinsicsMap | None = None,
+        grasp_camera: str | None = None,
+        servo_roi: tuple[float, float, float, float] | None = None,
+        servo_workspace: tuple[float, float, float, float] | None = None,
+        servo_table_z: float = 0.0,
+        servo_z_max: float | None = None,
+        home_service: str | None = None,
+        park_service: str | None = None,
         control_hz: float = 10.0,
         fresh_obs_timeout_s: float | None = None,
         camera_throttle_ms: int | float | None = None,
@@ -207,17 +282,24 @@ class RosEmbodiment(EmbodimentBase):
             )
         if not math.isfinite(control_hz) or control_hz <= 0:
             raise ValueError(f"control_hz must be positive and finite, got {control_hz!r}")
-        if command_topic is None or not command_topic:
+        if cartesian_command_topic is None and (command_topic is None or not command_topic):
             raise ValueError(
-                "command_topic is required; pass the arm controller command topic with "
-                "-E command_topic=/controller/command"
+                "command_topic is required for joint control; pass the arm controller topic "
+                "with -E command_topic=/controller/command"
             )
 
         parsed_joints = _parse_joints(joints)
+        cartesian_mode = cartesian_command_topic is not None
         parsed_low = _parse_numeric_list(action_low, "action_low")
         parsed_high = _parse_numeric_list(action_high, "action_high")
+        expected_bounds = 6 if cartesian_mode else len(parsed_joints)
         for arg, bounds in (("action_low", parsed_low), ("action_high", parsed_high)):
-            if len(bounds) != len(parsed_joints):
+            if len(bounds) != expected_bounds:
+                if cartesian_mode:
+                    raise ValueError(
+                        f"{arg} has {len(bounds)} bounds; Cartesian mode needs six action "
+                        "bounds: x,y,z,yaw,pitch,gripper"
+                    )
                 raise ValueError(
                     f"{arg} has {len(bounds)} bounds for {len(parsed_joints)} joints; "
                     "provide exactly one bound per configured joint"
@@ -264,12 +346,41 @@ class RosEmbodiment(EmbodimentBase):
             )
 
         parsed_cameras = _parse_cameras(cameras)
-        action_dim = len(parsed_joints) + (1 if gripper_topic is not None else 0)
-        if action_dim == 7 and eef_pose_topic is not None:
+        if cartesian_mode:
+            if eef_pose_topic is None or gripper_topic is None:
+                raise ValueError(
+                    "cartesian_command_topic requires eef_pose_topic and gripper_topic"
+                )
+            if not cartesian_frame.strip():
+                raise ValueError("cartesian_frame must be a non-empty ROS frame name")
+        action_dim = (
+            6 if cartesian_mode else len(parsed_joints) + (1 if gripper_topic is not None else 0)
+        )
+        if action_dim == 7 and eef_pose_topic is not None and not cartesian_mode:
             raise ValueError(
                 "omit eef_pose_topic on a 7-dim action space until core supports "
                 "key-priority reference matching"
             )
+        depth_topics = _parse_topics(depth_topics, "depth_topics", parsed_cameras)
+        info_topics = _parse_topics(camera_info_topics, "camera_info_topics", parsed_cameras)
+        extrinsics = _parse_extrinsics(camera_to_base, parsed_cameras)
+        calibrated_depth = set(depth_topics) & set(info_topics) & set(extrinsics)
+        if depth_topics and set(depth_topics) != calibrated_depth:
+            missing = sorted(set(depth_topics) - calibrated_depth)
+            raise ValueError(
+                f"metric depth cameras {missing} also need camera_info_topics and camera_to_base"
+            )
+        resolved_grasp_camera = grasp_camera or next(iter(depth_topics), None)
+        if resolved_grasp_camera is not None and resolved_grasp_camera not in depth_topics:
+            raise ValueError("grasp_camera must name a camera configured in depth_topics")
+        for window_name, window in (("servo_roi", servo_roi), ("servo_workspace", servo_workspace)):
+            if window is not None:
+                if len(window) != 4 or not all(math.isfinite(v) for v in window):
+                    raise ValueError(f"{window_name} must contain four finite numbers")
+                if window[0] >= window[1] or window[2] >= window[3]:
+                    raise ValueError(f"{window_name} must have x_min < x_max and y_min < y_max")
+        if servo_z_max is not None and not math.isfinite(servo_z_max):
+            raise ValueError("servo_z_max must be finite")
 
         resolved_fresh_timeout = (
             2.0 / control_hz if fresh_obs_timeout_s is None else float(fresh_obs_timeout_s)
@@ -304,20 +415,35 @@ class RosEmbodiment(EmbodimentBase):
         state_fields = [
             StateField(
                 key="joint_pos",
-                shape=(action_dim,),
+                shape=(len(parsed_joints) + (1 if gripper_topic is not None else 0),),
                 unit=CANONICAL_STATE_UNITS["joint_pos"],
             )
         ]
-        if gripper_topic is not None:
+        if cartesian_mode:
+            labels = ("x", "y", "z", "yaw", "pitch", "gripper")
+        elif gripper_topic is not None:
             assert gripper_low is not None and gripper_high is not None
             low_array = np.concatenate((low_array, np.asarray([gripper_low])))
             high_array = np.concatenate((high_array, np.asarray([gripper_high])))
             labels = (*parsed_joints, "gripper")
+        if gripper_topic is not None:
             state_fields.append(StateField("gripper", (1,), CANONICAL_STATE_UNITS["gripper"]))
         if eef_pose_topic is not None:
             state_fields.append(StateField("eef_pose", (7,), CANONICAL_STATE_UNITS["eef_pose"]))
+        if cartesian_mode:
+            state_fields.append(StateField("eef", (6,), CANONICAL_STATE_UNITS["eef_pos"]))
 
         capabilities = {SELF_PACED}
+        if parsed_cameras:
+            capabilities.add(RGB)
+        if calibrated_depth:
+            capabilities.update((METRIC_DEPTH, CAMERA_CALIBRATION))
+        if eef_pose_topic is not None:
+            capabilities.add(EEF_POSE_FEEDBACK)
+        if cartesian_mode:
+            capabilities.add(CARTESIAN_CONTROL)
+            if calibrated_depth:
+                capabilities.add(GRASP_TOOLS)
         if reset_service is not None:
             capabilities.add(RESETTABLE)
         self.info = EmbodimentInfo(
@@ -327,9 +453,15 @@ class RosEmbodiment(EmbodimentBase):
                 low=low_array,
                 high=high_array,
                 semantics=ActionSemantics(
-                    control_mode="joint_pos",
-                    rotation_repr="none",
-                    gripper="continuous" if gripper_topic is not None else "none",
+                    control_mode="eef_abs_pose" if cartesian_mode else "joint_pos",
+                    rotation_repr="yaw_pitch" if cartesian_mode else "none",
+                    gripper=(
+                        "binary"
+                        if cartesian_mode
+                        else "continuous"
+                        if gripper_topic is not None
+                        else "none"
+                    ),
                     frame="base",
                     dim_labels=labels,
                 ),
@@ -354,6 +486,7 @@ class RosEmbodiment(EmbodimentBase):
         self.joint_states_topic = joint_states_topic
         self.command_topic = command_topic
         self.command_type = command_type
+        self._simulated = simulated
         self.gripper_topic = gripper_topic
         self.gripper_command_type = resolved_gripper_type
         self.gripper_joint = gripper_joint
@@ -361,6 +494,19 @@ class RosEmbodiment(EmbodimentBase):
         self.gripper_high = gripper_high
         self.gripper_closed_at = gripper_closed_at
         self.eef_pose_topic = eef_pose_topic
+        self.cartesian_command_topic = cartesian_command_topic
+        self.cartesian_frame = cartesian_frame
+        self._cartesian_mode = cartesian_mode
+        self.depth_topics = depth_topics
+        self.camera_info_topics = info_topics
+        self.camera_to_base = extrinsics
+        self.grasp_camera = resolved_grasp_camera
+        self.servo_roi = servo_roi
+        self.servo_workspace = servo_workspace
+        self.servo_table_z = servo_table_z
+        self.servo_z_max = servo_z_max
+        self.home_service = home_service
+        self.park_service = park_service
         self.cameras = parsed_cameras
         self.control_hz = control_hz
         self.fresh_obs_timeout_s = resolved_fresh_timeout
@@ -384,6 +530,9 @@ class RosEmbodiment(EmbodimentBase):
         self._reset_count = 0
         self._warned_no_physical_reset = False
         self._validated_cameras: set[str] = set()
+        self._last_depth: dict[str, np.ndarray] = {}
+        self._perceptions: dict[str, Any] = {}
+        self._grasp_tools: Any = None
 
     def reset(self, scene: Scene, *, seed: int | None = None) -> Observation:
         """Connect lazily, perform the configured reset path, and return fresh state."""
@@ -429,25 +578,41 @@ class RosEmbodiment(EmbodimentBase):
             if remaining > 0:
                 self._sleep(remaining)
 
-        arm = data[: len(self.joints)]
         seq_at_publish = self._client.sequence(self.joint_states_topic)
         publish_time = self._clock()
-        if self.command_type == "joint_trajectory":
-            arm_message = build_joint_trajectory(
-                self.joints,
-                arm,
-                period_s=1.0 / self.control_hz,
-                ros_version=self.ros_version,
+        if self._cartesian_mode:
+            assert self.cartesian_command_topic is not None
+            self._client.publish(
+                self.cartesian_command_topic,
+                build_pose_stamped(data[:5], frame_id=self.cartesian_frame),
             )
         else:
-            arm_message = build_float64_multi_array(arm)
-        self._client.publish(self.command_topic, arm_message)
+            arm = data[: len(self.joints)]
+            if self.command_type == "joint_trajectory":
+                arm_message = build_joint_trajectory(
+                    self.joints,
+                    arm,
+                    period_s=1.0 / self.control_hz,
+                    ros_version=self.ros_version,
+                )
+            else:
+                arm_message = build_float64_multi_array(arm)
+            assert self.command_topic is not None
+            self._client.publish(self.command_topic, arm_message)
         self._last_publish_time = publish_time
 
         if self.gripper_topic is not None:
+            gripper_command = float(data[-1])
+            if self._cartesian_mode:
+                assert self.gripper_low is not None and self.gripper_high is not None
+                gripper_command = self.gripper_low + gripper_command * (
+                    self.gripper_high - self.gripper_low
+                )
+                if self.gripper_closed_at == "high":
+                    gripper_command = self.gripper_high - (gripper_command - self.gripper_low)
             self._client.publish(
                 self.gripper_topic,
-                build_gripper_command(data[-1], self.gripper_command_type),
+                build_gripper_command(gripper_command, self.gripper_command_type),
             )
         try:
             self._client.wait_for_sample(
@@ -490,15 +655,23 @@ class RosEmbodiment(EmbodimentBase):
                 "ROS 2: ros2 launch rosbridge_server rosbridge_websocket_launch.xml"
             ) from exc
 
-        self._client.advertise(
-            self.command_topic,
-            message_type=message_type(
-                "joint_trajectory"
-                if self.command_type == "joint_trajectory"
-                else "float64_multi_array",
-                self.ros_version,
-            ),
-        )
+        if self._cartesian_mode:
+            assert self.cartesian_command_topic is not None
+            self._client.advertise(
+                self.cartesian_command_topic,
+                message_type=message_type("pose_stamped", self.ros_version),
+            )
+        else:
+            assert self.command_topic is not None
+            self._client.advertise(
+                self.command_topic,
+                message_type=message_type(
+                    "joint_trajectory"
+                    if self.command_type == "joint_trajectory"
+                    else "float64_multi_array",
+                    self.ros_version,
+                ),
+            )
         if self.gripper_topic is not None:
             self._client.advertise(
                 self.gripper_topic,
@@ -520,6 +693,21 @@ class RosEmbodiment(EmbodimentBase):
                 subscription_id=f"inspect-robots-camera-{camera_name}",
                 message_type=message_type("compressed_image", self.ros_version),
                 throttle_rate=self.camera_throttle_ms,
+                queue_length=1,
+            )
+        for camera_name, topic in self.depth_topics.items():
+            self._client.subscribe(
+                topic,
+                subscription_id=f"inspect-robots-depth-{camera_name}",
+                message_type=message_type("image", self.ros_version),
+                throttle_rate=self.camera_throttle_ms,
+                queue_length=1,
+            )
+            self._client.subscribe(
+                self.camera_info_topics[camera_name],
+                subscription_id=f"inspect-robots-camera-info-{camera_name}",
+                message_type=message_type("camera_info", self.ros_version),
+                throttle_rate=0,
                 queue_length=1,
             )
         self._joint_state_preflight()
@@ -601,6 +789,8 @@ class RosEmbodiment(EmbodimentBase):
         if self.eef_pose_topic is not None:
             topics.append(self.eef_pose_topic)
         topics.extend(camera.topic for camera in self.cameras.values())
+        topics.extend(self.depth_topics.values())
+        topics.extend(self.camera_info_topics[name] for name in self.depth_topics)
         return tuple(dict.fromkeys(topics))
 
     def _capture_sequences(self, topics: Sequence[str]) -> dict[str, int]:
@@ -659,6 +849,8 @@ class RosEmbodiment(EmbodimentBase):
             eef_sample = self._required_sample(self.eef_pose_topic)
             self._check_staleness(self.eef_pose_topic, eef_sample, now)
             state["eef_pose"] = parse_pose_stamped(eef_sample.msg)
+            if self._cartesian_mode:
+                state["eef"] = self._eef_action(state["eef_pose"], float(state["gripper"][0]))
             state_stamps.append(eef_sample.stamp)
 
         images: dict[str, np.ndarray[Any, np.dtype[np.uint8]]] = {}
@@ -668,13 +860,174 @@ class RosEmbodiment(EmbodimentBase):
             self._check_staleness(camera.topic, sample, now)
             images[camera_name] = parse_compressed_image(sample.msg)
             image_times[camera_name] = sample.stamp
+        self._last_depth = {}
+        for camera_name, topic in self.depth_topics.items():
+            depth_sample = self._required_sample(topic)
+            self._check_staleness(topic, depth_sample, now)
+            depth = parse_metric_depth(depth_sample.msg)
+            camera = self.cameras[camera_name]
+            if depth.shape != (camera.height, camera.width):
+                raise ValueError(
+                    f"depth camera {camera_name!r} resolution {depth.shape[::-1]} does not "
+                    f"match RGB {camera.width}x{camera.height}"
+                )
+            self._last_depth[camera_name] = depth
+        extra: dict[str, Any] = {}
+        lines = self._rgbd_lines(images)
+        if lines:
+            extra["motion_report"] = {"lines": lines}
         return Observation(
             images=images,
             state=state,
             instruction=self._instruction,
             image_times=image_times,
             state_time=min(state_stamps),
+            extra=extra,
         )
+
+    @staticmethod
+    def _eef_action(pose: np.ndarray, gripper: float) -> np.ndarray:
+        """Project a ROS base-frame pose onto the shared yaw/pitch Cartesian action."""
+        from inspect_robots_grasping.rgbd_perception import quat_xyzw_to_matrix
+
+        rotation = quat_xyzw_to_matrix(pose[[4, 5, 6, 3]])
+        pitch = math.atan2(float(rotation[0, 2]), float(rotation[2, 2]))
+        yaw = math.atan2(float(rotation[1, 0]), float(rotation[1, 1]))
+        return np.asarray([pose[0], pose[1], pose[2], yaw, pitch, gripper], dtype=np.float64)
+
+    def metric_depth(self, camera_name: str) -> np.ndarray | None:
+        """Return the latest aligned 32FC1 metric depth for a configured camera."""
+        return self._last_depth.get(camera_name)
+
+    def camera_calibration(self, camera_name: str, width: int, height: int) -> Any | None:
+        """Combine CameraInfo intrinsics with the offline camera-to-base transform."""
+        if camera_name not in self.depth_topics or not self._initialized:
+            return None
+        camera = self.cameras[camera_name]
+        if (width, height) != (camera.width, camera.height):
+            raise ValueError(
+                f"calibration requested at {width}x{height}, stream is "
+                f"{camera.width}x{camera.height}"
+            )
+        sample = self._required_sample(self.camera_info_topics[camera_name])
+        k, info_width, info_height = parse_camera_info(sample.msg)
+        if (info_width, info_height) != (width, height):
+            raise ValueError("CameraInfo dimensions do not match the configured RGB-D stream")
+        if not np.all(np.isfinite(k)) or k[0] <= 0.0 or k[4] <= 0.0:
+            raise ValueError("CameraInfo focal lengths must be finite and positive")
+        from inspect_robots_grasping.rgbd_perception import (
+            CameraCalibration,
+            quat_xyzw_to_matrix,
+        )
+
+        transform = self.camera_to_base[camera_name]
+        return CameraCalibration.from_camera_info(
+            k,
+            quat_xyzw_to_matrix(transform[[4, 5, 6, 3]]),
+            transform[:3],
+        )
+
+    def _rgbd_lines(self, images: Mapping[str, np.ndarray]) -> list[str]:
+        """Render the shared object enumeration from aligned ROS RGB-D streams."""
+        lines: list[str] = []
+        for camera_name, depth in self._last_depth.items():
+            calibration = self.camera_calibration(camera_name, depth.shape[1], depth.shape[0])
+            if calibration is None:
+                continue
+            if camera_name not in self._perceptions:
+                from inspect_robots_grasping.object_perception import ObjectPerception
+
+                self._perceptions[camera_name] = ObjectPerception(
+                    calibration,
+                    table_z=self.servo_table_z,
+                    roi=self.servo_roi,
+                    z_max=self.servo_z_max,
+                )
+            lines.extend(self._perceptions[camera_name].lines(depth, images.get(camera_name)))
+        return lines
+
+    def set_search_roi(
+        self, window: tuple[float, float, float, float]
+    ) -> tuple[float, float, float, float] | None:
+        """Clamp the shared search window to the configured reachable workspace."""
+        if not all(math.isfinite(value) for value in window):
+            return None
+        x0, x1, y0, y1 = window
+        if self.servo_workspace is not None:
+            wx0, wx1, wy0, wy1 = self.servo_workspace
+            x0, x1 = max(x0, wx0), min(x1, wx1)
+            y0, y1 = max(y0, wy0), min(y1, wy1)
+        if x0 >= x1 or y0 >= y1:
+            return None
+        applied = (x0, x1, y0, y1)
+        self.servo_roi = applied
+        for perception in self._perceptions.values():
+            perception.roi = applied
+        return applied
+
+    def contribute_tools(self, action_space: Any) -> Any:
+        """Contribute the shared grasp tools only when every provider is configured."""
+        from inspect_robots.tools import ToolLibrary
+
+        if GRASP_TOOLS not in self.info.capabilities or self.grasp_camera is None:
+            return ToolLibrary()
+        if self._grasp_tools is None:
+            from inspect_robots_grasping import build_grasp_tools
+
+            camera = self.cameras[self.grasp_camera]
+            self._grasp_tools = build_grasp_tools(
+                self,
+                camera_name=self.grasp_camera,
+                width=camera.width,
+                height=camera.height,
+                table_z=self.servo_table_z,
+                roi=self.servo_roi,
+                z_max=self.servo_z_max,
+            )
+        return self._grasp_tools
+
+    def health(self) -> HealthReport:
+        """Check connectivity and configured stream freshness without moving the robot."""
+        try:
+            self._ensure_initialized()
+            observation = self._assemble_observation()
+            if self._cartesian_mode and observation.state.get("eef") is None:
+                raise RuntimeError("end-effector feedback is unavailable")
+            if self.depth_topics and self.metric_depth(self.grasp_camera or "") is None:
+                raise RuntimeError("metric depth is unavailable")
+            for camera_name in self.depth_topics:
+                self.camera_calibration(
+                    camera_name,
+                    self.cameras[camera_name].width,
+                    self.cameras[camera_name].height,
+                )
+            return HealthReport((HealthCheck("ros_streams", True, "fresh"),))
+        except Exception as exc:
+            return HealthReport((HealthCheck("ros_streams", False, str(exc)),))
+
+    def prepare_trial(self, scene: Scene) -> Readiness:
+        """Require configured calibration and safe physical/operator reset before motion."""
+        del scene
+        if not self._simulated and self.reset_service is None and not self.operator_reset_confirm:
+            return Readiness(
+                False, "real ROS trials require reset_service or operator_reset_confirm"
+            )
+        report = self.health()
+        return Readiness(report.ok, report.summary())
+
+    def home(self) -> None:
+        """Invoke an explicitly configured home service; never synthesize robot motion."""
+        if self.home_service is None:
+            return
+        self._ensure_initialized()
+        self._client.call_service(self.home_service)
+
+    def park(self) -> None:
+        """Invoke an explicitly configured safe park service, if one exists."""
+        if self.park_service is None:
+            return
+        self._ensure_initialized()
+        self._client.call_service(self.park_service)
 
     def _required_sample(self, topic: str) -> TopicSample:
         sample = self._client.latest(topic)

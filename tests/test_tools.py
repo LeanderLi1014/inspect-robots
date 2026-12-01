@@ -29,7 +29,7 @@ from inspect_robots.tools import (
     control_tools,
     termination_tools,
 )
-from inspect_robots.types import Action, Observation, Termination
+from inspect_robots.types import Action, ActionChunk, Observation, Termination
 
 _ARM_LABELS = tuple(
     f"{side}_{part}"
@@ -1354,6 +1354,25 @@ def _pose_space() -> Box:
     )
 
 
+def _yaw_pitch_space() -> Box:
+    return Box(
+        shape=(6,),
+        low=np.array([0.1, -0.3, 0.0, -np.pi, 0.0, 0.0]),
+        high=np.array([0.7, 0.3, 0.6, np.pi, 2.2, 1.0]),
+        semantics=ActionSemantics(
+            "eef_abs_pose",
+            rotation_repr="yaw_pitch",
+            frame="base",
+            dim_labels=("x", "y", "z", "yaw", "pitch", "gripper"),
+            max_step=(0.01, 0.01, 0.01, 0.2, 0.05, 0.01),
+        ),
+    )
+
+
+def _yaw_pitch_obs_space() -> ObservationSpace:
+    return ObservationSpace(state=StateSpec(fields=(StateField(key="eef", shape=(6,)),)))
+
+
 def test_pose_mode_tool_is_move_to_with_cartesian_contracts() -> None:
     obs_space = ObservationSpace(state=StateSpec(fields=(StateField(key="eef", shape=(4,)),)))
     toolset = build_toolset(_pose_space(), obs_space, control_hz=10.0)
@@ -1376,6 +1395,57 @@ def test_pose_mode_tool_is_move_to_with_cartesian_contracts() -> None:
         Observation(state={"eef": np.array([0.2, 0.0, 0.1, 0.0])}),
     )
     assert stale.error is not None and "move_to" in stale.error
+
+
+def test_yaw_pitch_binds_and_interpolates_across_the_wrap() -> None:
+    toolset = build_toolset(_yaw_pitch_space(), _yaw_pitch_obs_space(), control_hz=10.0)
+    move = toolset.schemas()[0]["function"]
+    assert move["name"] == "move_to"
+    assert "shortest angular path" in move["description"]
+    assert "pitch" in move["description"]
+
+    current = np.array([0.5, 0.0, 0.2, 3.0, 0.4, 1.0])
+    result = toolset.execute(
+        _call("move_to", targets={"yaw": -2.8}),
+        Observation(state={"eef": current}),
+    )
+    assert result.error is None and result.chunk is not None
+    actions = result.chunk.actions
+    assert len(actions) == 3
+    assert np.allclose(actions[0].data, [0.5, 0.0, 0.2, -3.122123, 0.4, 1.0])
+    assert np.allclose(actions[1].data, [0.5, 0.0, 0.2, -2.961058, 0.4, 1.0])
+    assert np.allclose(actions[2].data, [0.5, 0.0, 0.2, -2.8, 0.4, 1.0])
+
+    reverse_current = current.copy()
+    reverse_current[3] = -3.0
+    reverse = toolset.execute(
+        _call("move_to", targets={"yaw": 2.8}),
+        Observation(state={"eef": reverse_current}),
+    )
+    assert reverse.error is None and reverse.chunk is not None
+    assert np.allclose(
+        [action.data[3] for action in reverse.chunk.actions],
+        [3.122123, 2.961058, 2.8],
+    )
+
+    within_bounds = toolset.execute(
+        _call("move_to", targets={"yaw": 0.1}),
+        Observation(state={"eef": np.array([0.5, 0.0, 0.2, 0.0, 0.4, 1.0])}),
+    )
+    assert within_bounds.error is None and within_bounds.chunk is not None
+    lines = toolset.setpoint_lines(Observation(state={"eef": current}))
+    assert any(line.startswith("readback minus setpoint: yaw=") for line in lines)
+
+
+def test_yaw_pitch_residual_uses_shortest_angle() -> None:
+    control = control_tools(_yaw_pitch_space(), _yaw_pitch_obs_space(), control_hz=10.0)
+    residual = control.residual(
+        np.array([0.5, 0.0, 0.2, -2.8, 0.4, 1.0]),
+        Observation(state={"eef": np.array([0.5, 0.0, 0.2, 3.0, 0.4, 1.0])}),
+    )
+    assert residual is not None
+    assert residual[0] == "yaw"
+    assert np.isclose(residual[1], 2 * np.pi - 5.8)
 
 
 def test_joint_mode_tool_name_and_description_unchanged() -> None:
@@ -1618,6 +1688,95 @@ def test_a_replan_without_a_step_count_restarts_from_the_readback() -> None:
     assert toolset.setpoint_lines(replanned) == [
         "setpoint: none yet; the first move starts from the readback."
     ]
+
+
+# --- a chunk that never reached its setpoint -----------------------------------
+#
+# The visual servo is built open loop and returns its whole burst at once, so
+# its last waypoint is where the arm *should* be. When the arm stalls, that
+# unreached pose used to stay the held setpoint - and ``move_to`` builds every
+# unnamed dimension at the held setpoint from its first waypoint. The 2026-11-26
+# pour lost its cup exactly there: after a servo that stopped 7 cm high, 7 cm
+# aside and 0.28 rad short of its roll, the agent's "back straight out at
+# constant height" re-commanded yaw 0 / pitch -1.40 between the readback and
+# waypoint one, and the solver answered with a 20 cm sweep into the table.
+
+_SIDE_AIM = np.array([0.445, 0.000, 0.077, 0.0, -1.40, 1.0])
+#: The pose that servo actually left: 7 cm high, 7 cm aside, 0.28 rad short.
+_SIDE_STALLED = np.array([0.433, 0.0695, 0.1422, 0.2766, -1.5432, 1.0])
+
+
+def _side_grasp_toolset() -> Any:
+    """A yaw/pitch pose space that can hold the side-grasp pose above."""
+    space = Box(
+        shape=(6,),
+        low=np.array([0.10, -0.35, 0.0, -np.pi, -2.2, 0.0]),
+        high=np.array([0.75, 0.35, 0.60, np.pi, 0.20, 1.0]),
+        semantics=ActionSemantics(
+            "eef_abs_pose",
+            rotation_repr="yaw_pitch",
+            frame="base",
+            dim_labels=("x", "y", "z", "yaw", "pitch", "gripper"),
+            max_step=(0.003, 0.003, 0.002, 0.05, 0.05, 0.02),
+        ),
+    )
+    observation_space = ObservationSpace(
+        state=StateSpec(fields=(StateField(key="eef", shape=(6,)),))
+    )
+    return build_toolset(space, observation_space, control_hz=10.0)
+
+
+def _play_servo(control: Any, aim: npt.NDArray[np.float64], readback: Any) -> None:
+    """Adopt a contributed burst to ``aim`` at step 0, then observe ``readback``."""
+    chunk = ActionChunk(actions=[Action(data=aim.copy()) for _ in range(40)])
+    control.track(chunk, Observation(state={"eef": aim}, extra={"env_step": 0}))
+    control.setpoint_lines(Observation(state={"eef": readback}, extra={"env_step": 40}))
+
+
+def test_a_chunk_that_stops_short_drops_its_setpoint_and_says_so() -> None:
+    control = _side_grasp_toolset()
+    _play_servo(control, _SIDE_AIM, _SIDE_STALLED)
+    lines = control.setpoint_lines(
+        Observation(state={"eef": _SIDE_STALLED}, extra={"env_step": 40})
+    )
+    assert lines[0] == "setpoint: none yet; the first move starts from the readback."
+    assert lines[-1].startswith("STALLED:")
+    assert "y=+0.0695" in lines[-1] and "yaw=+0.2766" in lines[-1]
+
+
+def test_the_move_after_a_stall_keeps_the_pose_the_arm_actually_has() -> None:
+    control = _side_grasp_toolset()
+    _play_servo(control, _SIDE_AIM, _SIDE_STALLED)
+    moved = control.execute(
+        _call("move_to", targets={"x": 0.28, "y": 0.07, "z": 0.16}),
+        Observation(state={"eef": _SIDE_STALLED}, extra={"env_step": 40}),
+    )
+    assert moved.error is None and moved.chunk is not None
+    path = np.stack([action.data for action in moved.chunk.actions])
+    # The arm keeps the roll it reached instead of snapping 0.42 rad to the aim.
+    assert np.allclose(path[:, 3], float(_SIDE_STALLED[3]))
+    assert np.allclose(path[:, 4], float(_SIDE_STALLED[4]))
+    assert path[-1, 0] == pytest.approx(0.28)
+
+
+def test_a_close_where_the_stalled_servo_left_the_arm_is_refused() -> None:
+    control = _side_grasp_toolset()
+    _play_servo(control, _SIDE_AIM, _SIDE_STALLED)
+    close = control.execute(
+        _call("move_to", targets={"gripper": 0.0}),
+        Observation(state={"eef": _SIDE_STALLED}, extra={"env_step": 40}),
+    )
+    assert close.error is not None
+    assert "stopped short of its setpoint" in close.error
+
+
+def test_a_chunk_that_reaches_its_setpoint_keeps_it() -> None:
+    control = _side_grasp_toolset()
+    reached = _SIDE_AIM + np.array([0.002, -0.003, 0.003, 0.02, -0.01, 0.0])
+    _play_servo(control, _SIDE_AIM, reached)
+    lines = control.setpoint_lines(Observation(state={"eef": reached}, extra={"env_step": 40}))
+    assert not any(line.startswith("STALLED") for line in lines)
+    assert lines[0].startswith("setpoint: x=0.445")
 
 
 # --- setpoint lines ------------------------------------------------------------

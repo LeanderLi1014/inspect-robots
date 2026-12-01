@@ -24,7 +24,12 @@ classifiers = [
 # the user's NVIDIA Omniverse / Isaac Lab environment (and need a GPU). This adapter
 # imports them lazily so the package installs, registers, and is discoverable
 # (`inspect-robots list embodiments`) on any machine; only `reset()`/`step()` require Isaac.
-dependencies = ["inspect-robots>=0.2", "numpy>=1.24"]
+dependencies = [
+    "inspect-robots>=1.0.1",
+    "inspect-robots-grasping>=0.1",
+    "inspect-robots-tasks>=0.1",
+    "numpy>=1.24",
+]
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "pytest-cov>=5.0", "mypy>=1.11", "ruff>=0.6"]
@@ -43,6 +48,8 @@ Repository = "https://github.com/robocurve/inspect-robots"
 # workspace source when there is no workspace root).
 [tool.uv.sources]
 inspect-robots = { workspace = true }
+inspect-robots-grasping = { workspace = true }
+inspect-robots-tasks = { workspace = true }
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/inspect_robots_isaacsim"]
@@ -54,7 +61,7 @@ include = ["src/inspect_robots_isaacsim", "tests", "README.md"]
 extend = "../../pyproject.toml"
 
 [tool.ruff.lint.isort]
-known-first-party = ["inspect_robots", "inspect_robots_isaacsim"]
+known-first-party = ["inspect_robots", "inspect_robots_isaacsim", "inspect_robots_grasping"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["D1"]
@@ -65,7 +72,7 @@ strict = true
 # Isaac Sim / Isaac Lab / torch are not installed in lint/test environments and
 # ship no stubs; they are imported lazily inside methods. Don't fail strict on them.
 [[tool.mypy.overrides]]
-module = ["isaaclab.*", "isaaclab_tasks.*", "gymnasium.*", "torch.*", "omni.*", "PIL", "PIL.*"]
+module = ["isaaclab.*", "isaaclab_tasks.*", "gymnasium.*", "torch.*", "omni.*", "pxr", "PIL", "PIL.*"]
 ignore_missing_imports = true
 
 # PyPI readme: identical to README.md except GitHub-only alert syntax

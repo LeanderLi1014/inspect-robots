@@ -1,15 +1,16 @@
 """Translate the supported ROS message dictionaries to and from NumPy values.
 
 rosbridge performs ROS message conversion server-side. The adapter therefore
-needs only the six standard message shapes used for state, images, poses, arm
-commands, and gripper commands. ROS 1 and ROS 2 differ in type strings and in
-the duration keys inside ``JointTrajectory``.
+needs only the standard message shapes used for state, RGB-D images, calibration,
+poses, arm commands, and gripper commands. ROS 1 and ROS 2 differ in type strings
+and in the duration keys inside ``JointTrajectory``.
 """
 
 from __future__ import annotations
 
 import base64
 import binascii
+import math
 from collections.abc import Mapping, Sequence
 from io import BytesIO
 from typing import Any, Literal
@@ -21,6 +22,8 @@ from PIL import Image, UnidentifiedImageError
 MessageKind = Literal[
     "joint_state",
     "compressed_image",
+    "image",
+    "camera_info",
     "pose_stamped",
     "joint_trajectory",
     "float64_multi_array",
@@ -30,6 +33,8 @@ MessageKind = Literal[
 _ROS1_TYPES: dict[MessageKind, str] = {
     "joint_state": "sensor_msgs/JointState",
     "compressed_image": "sensor_msgs/CompressedImage",
+    "image": "sensor_msgs/Image",
+    "camera_info": "sensor_msgs/CameraInfo",
     "pose_stamped": "geometry_msgs/PoseStamped",
     "joint_trajectory": "trajectory_msgs/JointTrajectory",
     "float64_multi_array": "std_msgs/Float64MultiArray",
@@ -38,6 +43,8 @@ _ROS1_TYPES: dict[MessageKind, str] = {
 _ROS2_TYPES: dict[MessageKind, str] = {
     "joint_state": "sensor_msgs/msg/JointState",
     "compressed_image": "sensor_msgs/msg/CompressedImage",
+    "image": "sensor_msgs/msg/Image",
+    "camera_info": "sensor_msgs/msg/CameraInfo",
     "pose_stamped": "geometry_msgs/msg/PoseStamped",
     "joint_trajectory": "trajectory_msgs/msg/JointTrajectory",
     "float64_multi_array": "std_msgs/msg/Float64MultiArray",
@@ -103,6 +110,51 @@ def parse_compressed_image(msg: Mapping[str, Any]) -> npt.NDArray[np.uint8]:
         ) from exc
 
 
+def parse_metric_depth(msg: Mapping[str, Any]) -> npt.NDArray[np.float64]:
+    """Decode an aligned ROS ``Image`` with big-endian IEEE float32 metric depth."""
+    if msg.get("encoding") != "32FC1":
+        raise ValueError("metric depth Image encoding must be '32FC1'")
+    try:
+        height = int(msg["height"])
+        width = int(msg["width"])
+        step = int(msg["step"])
+        encoded = msg["data"]
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(
+            "metric depth Image needs integer height/width/step and base64 data"
+        ) from exc
+    if height < 1 or width < 1 or step < width * 4 or step % 4:
+        raise ValueError("metric depth Image has invalid dimensions or row padding")
+    if not isinstance(encoded, str):
+        raise ValueError("metric depth Image data must be a base64 string")
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except binascii.Error as exc:
+        raise ValueError("metric depth Image data is not valid base64") from exc
+    if len(raw) != height * step:
+        raise ValueError(
+            f"metric depth Image has {len(raw)} bytes, expected {height * step} for its dimensions"
+        )
+    dtype = np.dtype(">f4")
+    rows = np.frombuffer(raw, dtype=dtype).reshape(height, step // 4)[:, :width]
+    depth = np.asarray(rows, dtype=np.float64).copy()
+    depth[~np.isfinite(depth) | (depth < 0.0)] = np.nan
+    return depth
+
+
+def parse_camera_info(msg: Mapping[str, Any]) -> tuple[npt.NDArray[np.float64], int, int]:
+    """Return CameraInfo intrinsics K and declared image dimensions."""
+    try:
+        k = np.asarray(msg["k"], dtype=np.float64)
+        width = int(msg["width"])
+        height = int(msg["height"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("CameraInfo needs nine numeric k values and integer width/height") from exc
+    if k.size != 9 or width < 1 or height < 1:
+        raise ValueError("CameraInfo k must have nine values and dimensions must be positive")
+    return k.reshape(9), width, height
+
+
 def parse_pose_stamped(msg: Mapping[str, Any]) -> npt.NDArray[np.float64]:
     """Convert PoseStamped xyz plus xyzw orientation to ``[x, y, z, qw, qx, qy, qz]``."""
     try:
@@ -124,6 +176,26 @@ def parse_pose_stamped(msg: Mapping[str, Any]) -> npt.NDArray[np.float64]:
             "PoseStamped must contain numeric pose.position.{x,y,z} and "
             "pose.orientation.{x,y,z,w} fields"
         ) from exc
+
+
+def build_pose_stamped(values: npt.ArrayLike, *, frame_id: str) -> dict[str, Any]:
+    """Build PoseStamped from ``[x, y, z, yaw, pitch]`` (roll fixed at zero)."""
+    action = np.asarray(values, dtype=np.float64).reshape(-1)
+    if action.size != 5 or not np.all(np.isfinite(action)) or not frame_id:
+        raise ValueError("Cartesian target needs five finite values and a non-empty frame_id")
+    x, y, z, yaw, pitch = (float(v) for v in action)
+    cy, sy = math.cos(yaw / 2.0), math.sin(yaw / 2.0)
+    cp, sp = math.cos(pitch / 2.0), math.sin(pitch / 2.0)
+    # qy(pitch) * qz(yaw), expressed as ROS xyzw. This matches the
+    # shared yaw_pitch semantics used by the Isaac adapter.
+    qx, qy, qz, qw = sp * sy, sp * cy, cp * sy, cp * cy
+    return {
+        "header": {"frame_id": frame_id},
+        "pose": {
+            "position": {"x": x, "y": y, "z": z},
+            "orientation": {"x": qx, "y": qy, "z": qz, "w": qw},
+        },
+    }
 
 
 def build_joint_trajectory(

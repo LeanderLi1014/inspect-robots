@@ -36,6 +36,7 @@ RotationRepr = Literal[
     "rot6d",
     "axis_angle",
     "euler_xyz",
+    "yaw_pitch",
 ]
 GripperKind = Literal["none", "continuous", "binary"]
 Frame = Literal["base", "world", "camera"]
@@ -59,6 +60,10 @@ class ActionSemantics:
     entry leaves that dimension to range-based defaults. Displacement and rate
     boxes already declare per-step limits through their bounds, so declarations
     are rejected for those modes.
+
+    ``rotation_repr="yaw_pitch"`` names the two-axis absolute orientation used
+    by Cartesian arms without roll. Its ``dim_labels`` must contain exactly one
+    ``yaw`` and one ``pitch``; yaw changes use the shortest angular difference.
     """
 
     control_mode: ControlMode
@@ -69,6 +74,22 @@ class ActionSemantics:
     max_step: tuple[float | None, ...] | None = None
 
     def __post_init__(self) -> None:
+        if self.rotation_repr == "yaw_pitch":
+            if self.control_mode != "eef_abs_pose":
+                raise ValueError(
+                    "ActionSemantics.rotation_repr='yaw_pitch' is only valid for "
+                    "control_mode='eef_abs_pose'"
+                )
+            if self.dim_labels is None:
+                raise ValueError(
+                    "ActionSemantics.rotation_repr='yaw_pitch' requires dim_labels "
+                    "with named yaw and pitch dimensions"
+                )
+            if self.dim_labels.count("yaw") != 1 or self.dim_labels.count("pitch") != 1:
+                raise ValueError(
+                    "ActionSemantics.rotation_repr='yaw_pitch' requires exactly one "
+                    "yaw and one pitch dimension in dim_labels"
+                )
         if self.max_step is None:
             return
         for entry in self.max_step:

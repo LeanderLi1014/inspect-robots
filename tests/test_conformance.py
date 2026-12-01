@@ -572,6 +572,23 @@ def test_unlimitable_rotation_repr_is_an_error() -> None:
     assert codes["guardrails"] == "error"
 
 
+def test_absolute_yaw_pitch_is_guardrail_conformant() -> None:
+    info = _info(
+        space=Box(
+            shape=(6,),
+            low=np.array([0.1, -0.3, 0.0, -np.pi, 0.0, 0.0]),
+            high=np.array([0.7, 0.3, 0.6, np.pi, 2.2, 1.0]),
+            semantics=ActionSemantics(
+                "eef_abs_pose",
+                rotation_repr="yaw_pitch",
+                dim_labels=("x", "y", "z", "yaw", "pitch", "gripper"),
+            ),
+        ),
+        obs=ObservationSpace(state=StateSpec(fields=(StateField(key="eef", shape=(6,)),))),
+    )
+    assert "guardrails" not in _codes(info)
+
+
 def test_delta_pose_euler_rotation_deltas_are_guardrail_conformant() -> None:
     # eef_delta_pose carries rotation deltas, which clamp per dimension, so a
     # euler-delta embodiment (e.g. BridgeData V2's 7-D xyz+euler deltas) is

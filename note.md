@@ -23,3 +23,14 @@ source /media/li/1/inspect_robots/inspect-robots/.env
 
 ----------------------------
 cd /media/li/1/inspect_robots/inspect-robots/plugins/inspect-robots-isaacsim && source /media/li/1/inspect_robots/inspect-robots/.env && /media/li/1/isaac6_env/bin/python scripts/run_general_task.py --task pour
+
+----------------------------
+
+cd /media/li/1/inspect_robots/inspect-robots/plugins/inspect-robots-isaacsim
+
+source /media/li/1/inspect_robots/inspect-robots/.env
+
+/media/li/1/isaac6_env/bin/python scripts/run_general_task.py \
+  --task pour \
+  --video-out logs/pour_yaw_pitch_run11.mp4 \
+  --camera-video-out logs/pour_yaw_pitch_cam11.mp4

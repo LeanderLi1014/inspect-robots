@@ -38,6 +38,13 @@ AUTO_RESET: Capability = "auto_reset"
 PRIVILEGED_SUCCESS: Capability = "privileged_success"
 RENDERABLE: Capability = "renderable"
 SELF_PACED: Capability = "self_paced"
+# RGB-D 抓取任务所需的感知、反馈、控制和工具能力。
+RGB: Capability = "rgb"
+METRIC_DEPTH: Capability = "metric_depth"
+CAMERA_CALIBRATION: Capability = "camera_calibration"
+EEF_POSE_FEEDBACK: Capability = "eef_pose_feedback"
+CARTESIAN_CONTROL: Capability = "cartesian_control"
+GRASP_TOOLS: Capability = "grasp_tools"
 
 
 @dataclass(frozen=True)

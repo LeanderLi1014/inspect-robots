@@ -9,7 +9,7 @@ import pytest
 
 from inspect_robots import eval
 from inspect_robots.compat import assert_compatible, check_compatibility
-from inspect_robots.embodiment import EmbodimentInfo
+from inspect_robots.embodiment import METRIC_DEPTH, RGB, EmbodimentInfo
 from inspect_robots.errors import CompatibilityError
 from inspect_robots.mock import CubePickEmbodiment, ScriptedPolicy
 from inspect_robots.mock.policies import _ACTION_SPACE
@@ -160,6 +160,27 @@ def test_scene_target_realizability() -> None:
     )
     report = check_compatibility(ScriptedPolicy(), embodiment, task)
     assert any(i.code == "scene_target" for i in report.errors)
+
+
+def test_task_requires_declared_capabilities() -> None:
+    embodiment = CubePickEmbodiment()
+    embodiment.info = replace(embodiment.info, capabilities=frozenset({RGB}))
+    task = Task(
+        name="perceived",
+        scenes=[Scene(id="s", instruction="x")],
+        scorer=success_at_end(),
+        max_steps=10,
+        required_capabilities=frozenset({RGB, METRIC_DEPTH}),
+    )
+    report = check_compatibility(ScriptedPolicy(), embodiment, task)
+    (issue,) = [item for item in report.errors if item.code == "task_capabilities"]
+    assert "metric_depth" in issue.message
+    assert RGB in embodiment.info.capabilities
+    with pytest.raises(CompatibilityError, match="task_capabilities"):
+        assert_compatible(ScriptedPolicy(), embodiment, task)
+
+    embodiment.info = replace(embodiment.info, capabilities=frozenset({RGB, METRIC_DEPTH}))
+    assert check_compatibility(ScriptedPolicy(), embodiment, task).ok
 
 
 def test_seconds_task_with_valid_control_rate_is_compatible() -> None:

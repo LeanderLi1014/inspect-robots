@@ -14,9 +14,11 @@ simulator.
 
 Default profile: a 7-DoF **Franka Panda** under **joint-position** control with a
 binary gripper (action dim ``= num_arm_joints + 1``). ``action_mode="eef_abs"``
-switches to absolute end-effector control (``[x, y, z, gripper]``, dim 4) backed
-by Isaac Lab's differential-IK tasks such as ``Isaac-Stack-Cube-Franka-IK-Abs-v0``.
-Everything is configurable so any Isaac Lab manipulation task can be wrapped.
+switches to absolute end-effector control (``[x, y, z, yaw, pitch, gripper]``, dim 6)
+backed by Isaac Lab's differential IK. The adapter installs an IK action when the
+task only provides joint control, or aligns an existing IK action with its reported
+end-effector frame. Everything is configurable so any Isaac Lab manipulation task
+can be wrapped.
 
 Version note: Isaac Lab's gym wrapper returns a dict observation grouped by
 ``"policy"`` and batched over ``num_envs``. The obs/action *group keys* and the
@@ -35,10 +37,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
@@ -53,6 +55,14 @@ from inspect_robots import (
     StateField,
     StateSpec,
     StepResult,
+)
+from inspect_robots.embodiment import (
+    CAMERA_CALIBRATION,
+    CARTESIAN_CONTROL,
+    EEF_POSE_FEEDBACK,
+    GRASP_TOOLS,
+    METRIC_DEPTH,
+    RGB,
 )
 from inspect_robots.spaces import CANONICAL_STATE_UNITS
 
@@ -91,20 +101,26 @@ _GRIPPER_CLOSE_THRESHOLD = 0.5
 # grasp pitch about world +y in radians, plus the binary gripper open fraction.
 # The yaw dim lets the policy rotate the jaws to match the cube's in-image
 # orientation; a frozen world-axis jaw direction grasps a yawed cube across its
-# diagonal and slips on lift. The pitch dim tilts the held object: pitch > 0
-# rotates the hand's down-axis toward world -x (the arm side). A cup's mouth
-# faces the hand's UP axis, i.e. the other way, so a positive pitch empties it
-# toward world +x - the receiver must sit at LARGER x than the pour point.
-# Getting this backwards put the bowl arm-ward in three dead pour runs.
+# diagonal and slips on lift. The pitch dim tilts the held object: the hand's
+# down axis lands on (-sin pitch, 0, -cos pitch), so a positive pitch swings it
+# toward world -x and a negative pitch toward world +x. A cup picked UPRIGHT by a
+# side grasp keeps its axis fixed in the tool frame, so its mouth direction is
+# (cos pitch, 0, -sin pitch): upright at -1.57, level toward +x at 0, and only
+# past +1.6 down-and--x. (A top-down grasp instead leaves the mouth on the hand's
+# up axis, (sin pitch, 0, cos pitch).) The sign of the pitch therefore decides
+# which side the water lands on; getting that backwards put the bowl behind the
+# pour in three dead runs.
 _EEF_WORKSPACE_LIMITS: tuple[tuple[float, float], ...] = (
     (0.15, 0.75),  # x: reach in front of the arm
     (-0.45, 0.45),  # y: lateral sweep over the table
     (0.0, 0.6),  # z: table top to well above the workspace
     (-np.pi / 2, np.pi / 2),  # yaw: jaw rotation about world +z (rad)
-    # pitch: tilt about world +y (rad); 0 = upright top-down. The ceiling is past
+    # pitch: tilt about world +y (rad); 0 = upright top-down. Both signs are open
+    # because the approach direction is chosen with the same number: a side grasp
+    # at -pi/2 comes in along world +x, at +pi/2 along -x. The ceilings are past
     # 180 deg on purpose: rigid contents (a cup of balls) only leave once the
     # mouth points BELOW horizontal, and the readback trails the command by ~0.15.
-    (0.0, 2.2),
+    (-2.2, 2.2),
 )
 # Per-control-step change caps (m / rad / fraction) for the eef dims. These decide how
 # many env steps one move_to interpolation plays, and must be SMALL enough that
@@ -119,9 +135,9 @@ _EEF_WORKSPACE_LIMITS: tuple[tuple[float, float], ...] = (
 _EEF_MAX_STEP = (0.003, 0.003, 0.002, 0.05, 0.05, 0.0125)
 # Stack Franka tasks observe ``eef_pos`` at an ``ee_frame`` offset from the
 # ``panda_hand`` body the IK action term commands (stack_env_cfg: hand + a
-# [0, 0, 0.1034] offset in the hand frame). eef_abs mode holds the hand at a
-# top-down grasp orientation and compensates this offset so move_to targets
-# share the frame the observations report.
+# [0, 0, 0.1034] offset in the hand frame). ``_install_ik_action`` gives the IK
+# term the SAME offset, which makes Isaac interpret the action's xyz directly in
+# that observed frame: the command must therefore carry no offset of its own.
 _EE_FRAME_HAND_OFFSET = np.array([0.0, 0.0, 0.1034], dtype=np.float64)
 # eef_abs grasp orientation: a true vertical top-down pose (hand +z pointing
 # straight down at the table), as (x, y, z, w). Freezing the *reset* orientation
@@ -208,6 +224,21 @@ def _missing_isaac(exc: ImportError) -> RuntimeError:
         "reading .info work without it, but reset()/step() require it. "
         "See: https://isaac-sim.github.io/IsaacLab/"
     )
+
+
+def _mapping_get(obj: Any, key: str) -> Any:
+    """Read a field from a dict-like or attribute-style Isaac config."""
+    if isinstance(obj, Mapping):
+        return obj.get(key)
+    return getattr(obj, key, None)
+
+
+def _mapping_set(obj: Any, key: str, value: Any) -> None:
+    """Write a field on a dict-like or attribute-style Isaac config."""
+    if isinstance(obj, MutableMapping):
+        obj[key] = value
+    else:
+        setattr(obj, key, value)
 
 
 def _disable_debug_vis(cfg: Any) -> None:
@@ -324,11 +355,17 @@ class IsaacSimEmbodiment:
         gripper command, so the action dimension is ``num_arm_joints + 1``.
     action_mode:
         ``"joint_pos"`` (default) commands absolute joint targets; ``"eef_abs"``
-        commands absolute Cartesian end-effector targets ``[x, y, z, gripper]``
-        for differential-IK tasks. The IK commands the ``panda_hand`` body with
-        orientation held at a vertical top-down grasp pose, and compensates the
-        task's ``ee_frame`` hand offset so move_to targets share the observation
-        frame.
+        commands absolute Cartesian end-effector targets
+        ``[x, y, z, yaw, pitch, gripper]``. Yaw uses the shortest angular path and
+        pitch remains linear. The IK commands the ``ee_frame`` point (the
+        ``panda_hand`` body plus the ``body_offset`` installed by
+        ``_install_ik_action``) with orientation ``Ry(pitch) @ Rz(yaw)`` applied
+        to a vertical top-down grasp pose, so the commanded x/y/z is the same
+        frame the observations report.
+    eef_joint_names:
+        Explicit arm joint names or patterns for ``eef_abs`` tasks whose arm
+        action uses an ambiguous wildcard. Required only when the task's
+        ``arm_action.joint_names`` is missing or ``[".*"]``.
     cameras:
         Camera streams the task renders, as ``(name, height, width[, channels])``
         tuples. Match the names your policy requires (Inspect Robots remaps if needed).
@@ -357,6 +394,11 @@ class IsaacSimEmbodiment:
         ``step()`` and encoded to ``camera_video_out`` (an MP4) on ``close()``.
         This records the pure camera view at full frame, independent of any GUI
         window, so it works headless too and never captures window chrome.
+    camera_rig_overrides:
+        Per-camera overrides merged over ``_CAMERA_RIG`` when sensors are injected.
+        Keys name physical sensors; values may replace pose or lens fields. An empty
+        mapping keeps every task on the shared defaults, while a task can move only
+        its close-up camera without changing RGB-D calibration for other streams.
     viewport_view / viewport_zoom:
         Framing for the human-facing Kit viewport (the GUI window and
         ``video_out``; never a policy sensor). Isaac opens that camera ~10 m up
@@ -375,6 +417,7 @@ class IsaacSimEmbodiment:
         *,
         num_arm_joints: int = 7,
         action_mode: str = "joint_pos",
+        eef_joint_names: Sequence[str] | None = None,
         cameras: Sequence[tuple[str, int, int] | tuple[str, int, int, int]] = (
             ("base_rgb", 224, 224, 3),
         ),
@@ -396,6 +439,7 @@ class IsaacSimEmbodiment:
         record_camera: bool = False,
         camera_video_out: str = "logs/cam_run.mp4",
         camera_record_name: str | None = None,
+        camera_rig_overrides: Mapping[str, Mapping[str, Any]] | None = None,
         viewport_view: tuple[float, float, float] | None = None,
         viewport_zoom: float = 0.3,
         servo_skill: bool = False,
@@ -416,6 +460,9 @@ class IsaacSimEmbodiment:
         self.task_id = task_id
         self.num_arm_joints = num_arm_joints
         self._action_mode = action_mode
+        self.eef_joint_names = (
+            tuple(str(name) for name in eef_joint_names) if eef_joint_names is not None else None
+        )
         self.headless = headless
         self.device = device
         self.obs_group = obs_group
@@ -457,6 +504,11 @@ class IsaacSimEmbodiment:
         self._cam_capture_interval = 1  # set in _ensure_env once control_hz is known
         # Which declared stream the camera video records; None = the first one.
         self._camera_record_name = camera_record_name
+        # Copy both levels: callers may reuse their config, and injection must never
+        # mutate the shared rig that later cube/mug runs depend on.
+        self._camera_rig_overrides = {
+            name: dict(rig) for name, rig in (camera_rig_overrides or {}).items()
+        }
         # RGB-D perception: raw metric depth per stream, kept before the display
         # normalisation, plus the lazily-built perception object. The cameras are
         # fixed, so its calibration is read once and reused.
@@ -509,8 +561,8 @@ class IsaacSimEmbodiment:
         fields: tuple[StateField, ...]
         dim_labels: tuple[str, ...]
         if self._action_mode == "eef_abs":
-            # Absolute end-effector control: 3 Cartesian dims + grasp yaw +
-            # binary gripper. The declared max_step caps set how many env steps
+            # Absolute end-effector control: 3 Cartesian dims + grasp yaw/pitch
+            # + binary gripper. The declared max_step caps set how many env steps
             # one move_to interpolation plays (about 4 steps per 15 cm of
             # travel, ~50 for a full gripper sweep), keeping the budget comfortable.
             action_dim = len(_EEF_WORKSPACE_LIMITS) + 1
@@ -523,7 +575,7 @@ class IsaacSimEmbodiment:
             dim_labels = ("x", "y", "z", "yaw", "pitch", "gripper")
             semantics = ActionSemantics(
                 control_mode="eef_abs_pose",
-                rotation_repr="none",
+                rotation_repr="yaw_pitch",
                 gripper="binary",
                 frame="base",
                 dim_labels=dim_labels,
@@ -554,6 +606,17 @@ class IsaacSimEmbodiment:
             )
             fields = _default_state_fields(num_arm_joints)
 
+        capabilities = set(_DEFAULT_CAPABILITIES)
+        if camera_specs:
+            capabilities.add(RGB)
+        camera_names = {camera.name for camera in camera_specs}
+        if camera_names.intersection(_DEPTH_STREAMS):
+            capabilities.update((METRIC_DEPTH, CAMERA_CALIBRATION))
+        if self._action_mode == "eef_abs":
+            capabilities.update((EEF_POSE_FEEDBACK, CARTESIAN_CONTROL))
+            if servo_skill and {METRIC_DEPTH, CAMERA_CALIBRATION} <= capabilities:
+                capabilities.add(GRASP_TOOLS)
+
         self.info = EmbodimentInfo(
             name=name,
             action_space=Box(
@@ -568,7 +631,7 @@ class IsaacSimEmbodiment:
             ),
             control_hz=control_hz,
             is_simulated=True,
-            capabilities=_DEFAULT_CAPABILITIES,
+            capabilities=frozenset(capabilities),
             supported_setups=frozenset(supported_setups),
             supported_target_kinds=frozenset(supported_target_kinds),
         )
@@ -658,7 +721,7 @@ class IsaacSimEmbodiment:
         _request_named_obs_terms(env_cfg, self.obs_group)
         self._inject_camera(env_cfg)
         if self._action_mode == "eef_abs":
-            self._tune_eef_ik(env_cfg)
+            self._configure_eef_action(env_cfg)
         self._env = gym.make(self.task_id, cfg=env_cfg, render_mode="rgb_array")
 
         if self._record_video:
@@ -696,26 +759,77 @@ class IsaacSimEmbodiment:
             if spawn is not None and hasattr(spawn, "usd_path"):
                 spawn.usd_path = str(_LOCAL_GRID_USD)
 
-    def _tune_eef_ik(self, env_cfg: Any) -> None:
-        """Regularize the differential-IK so low grasps track instead of stalling.
+    def _configure_eef_action(self, env_cfg: Any) -> None:
+        """Install or align the differential-IK action used by Cartesian mode.
 
-        The gripper term is kept exactly as the task defines it (binary
-        open/close); the policy's open fraction maps to close/open in step(),
-        so a grasp always commands the full finger travel and the pads rest
-        wherever the contact geometry stops them. Probes on 2026-11-12 showed
-        the squeeze-force magnitude is not the drop cause - a light squeeze
-        and a full close behave identically once the contact geometry is
-        right - so there is no continuous aperture here. Tasks without a
-        differential-IK arm action keep their damping untouched.
+        Existing IK actions keep their task-specific settings while their body,
+        offset, scale and controller are aligned with this adapter. A joint action
+        is replaced only when its arm joints are explicit, so IK never accidentally
+        drives the fingers. The gripper action term is left untouched.
         """
-        actions = getattr(env_cfg, "actions", None)
-        arm = getattr(actions, "arm_action", None)
-        controller = getattr(arm, "controller", None)
-        if controller is None or not hasattr(controller, "ik_params"):
+        try:
+            from isaaclab.controllers.differential_ik_cfg import DifferentialIKControllerCfg
+            from isaaclab.envs.mdp.actions.actions_cfg import (
+                DifferentialInverseKinematicsActionCfg,
+            )
+        except ImportError as exc:  # pragma: no cover - requires an Isaac install
+            raise _missing_isaac(exc) from exc
+
+        actions = _mapping_get(env_cfg, "actions")
+        if actions is None:
+            raise ValueError(
+                f"task {self.task_id!r} has no actions config; Cartesian control "
+                "needs an arm action term to replace"
+            )
+        existing = _mapping_get(actions, "arm_action")
+        if existing is None:
+            raise ValueError(
+                f"task {self.task_id!r} has no arm_action; Cartesian control needs "
+                "an arm action term to replace"
+            )
+        # Isaac Lab changed OffsetCfg.rot from wxyz to xyzw across versions.
+        # Omitting rot lets each version use its own identity-quaternion default.
+        offset = DifferentialInverseKinematicsActionCfg.OffsetCfg(
+            pos=(0.0, 0.0, float(_EE_FRAME_HAND_OFFSET[2]))
+        )
+        if isinstance(existing, DifferentialInverseKinematicsActionCfg):
+            _mapping_set(existing, "body_name", "panda_hand")
+            _mapping_set(existing, "body_offset", offset)
+            _mapping_set(existing, "scale", 1.0)
+            controller = _mapping_get(existing, "controller")
+            if controller is not None:
+                _mapping_set(controller, "command_type", "pose")
+                _mapping_set(controller, "use_relative_mode", False)
+                _mapping_set(controller, "ik_method", "dls")
+                params = dict(_mapping_get(controller, "ik_params") or {})
+                params["lambda_val"] = _EEF_IK_LAMBDA
+                _mapping_set(controller, "ik_params", params)
             return
-        params = dict(controller.ik_params or {})
-        params["lambda_val"] = _EEF_IK_LAMBDA
-        controller.ik_params = params
+
+        joint_names = list(self.eef_joint_names or _mapping_get(existing, "joint_names") or ())
+        if not joint_names or joint_names == [".*"]:
+            raise ValueError(
+                "cannot infer which joints the Cartesian action term should drive: "
+                "the task's arm action has no explicit joint_names. Pass "
+                "eef_joint_names=('panda_joint.*',) (or the patterns for your arm)."
+            )
+        _mapping_set(
+            actions,
+            "arm_action",
+            DifferentialInverseKinematicsActionCfg(
+                asset_name=_mapping_get(existing, "asset_name") or "robot",
+                joint_names=joint_names,
+                body_name="panda_hand",
+                body_offset=offset,
+                controller=DifferentialIKControllerCfg(
+                    command_type="pose",
+                    use_relative_mode=False,
+                    ik_method="dls",
+                    ik_params={"lambda_val": _EEF_IK_LAMBDA},
+                ),
+                scale=1.0,
+            ),
+        )
 
     def _inject_camera(self, env_cfg: Any) -> None:
         """Inject every declared camera stream when the task declares none.
@@ -753,7 +867,10 @@ class IsaacSimEmbodiment:
                 types.append(data_type)
 
         for name, types in sensors.items():
-            rig = _CAMERA_RIG.get(name, _DEFAULT_RIG)
+            rig = {
+                **_CAMERA_RIG.get(name, _DEFAULT_RIG),
+                **self._camera_rig_overrides.get(name, {}),
+            }
             height, width = resolutions[name]
             setattr(
                 env_cfg.scene,
@@ -1175,6 +1292,14 @@ class IsaacSimEmbodiment:
             extra["motion_report"] = {"lines": lines}
         return Observation(images=images, state=state, instruction=instruction, extra=extra)
 
+    def metric_depth(self, camera_name: str) -> np.ndarray | None:
+        """Return the latest raw metric depth for a declared depth stream."""
+        return self._last_depth.get(camera_name)
+
+    def camera_calibration(self, sensor_name: str, width: int, height: int) -> Any | None:
+        """Return the fixed sensor's pinhole and camera-to-base calibration."""
+        return self._camera_calibration(sensor_name, width, height)
+
     def _camera_calibration(self, sensor_name: str, width: int, height: int) -> Any | None:
         """Read a camera's own pose and build its calibration, or ``None``.
 
@@ -1187,11 +1312,14 @@ class IsaacSimEmbodiment:
         if env is None:
             return None
         try:
-            from inspect_robots_isaacsim.rgbd_perception import CameraCalibration
+            from inspect_robots_grasping.rgbd_perception import CameraCalibration
 
-            camera = env.unwrapped.scene[sensor_name]
+            # A declared depth stream is a second output of its RGB sensor, not a
+            # scene entity of its own, and the servo tool asks by stream name.
+            source = _DEPTH_STREAMS.get(sensor_name, (sensor_name,))[0]
+            camera = env.unwrapped.scene[source]
             data = camera.data
-            rig = _CAMERA_RIG.get(sensor_name, _DEFAULT_RIG)
+            rig = _CAMERA_RIG.get(source, _DEFAULT_RIG)
             # These are warp ProxyArrays backed by GPU memory: .torch is the
             # zero-copy tensor view and _np moves it to the host. Indexing the
             # proxy directly would hand numpy a CUDA tensor and raise.
@@ -1244,7 +1372,7 @@ class IsaacSimEmbodiment:
                 if calibration is None:
                     return []
                 if self._perception_mode == "object":
-                    from inspect_robots_isaacsim.object_perception import ObjectPerception
+                    from inspect_robots_grasping.object_perception import ObjectPerception
 
                     self._rgbd = ObjectPerception(
                         calibration,
@@ -1253,13 +1381,13 @@ class IsaacSimEmbodiment:
                         z_max=self._servo_z_max,
                     )
                 else:
-                    from inspect_robots_isaacsim.rgbd_perception import RgbdPerception
+                    from inspect_robots_grasping.rgbd_perception import RgbdPerception
 
                     self._rgbd = RgbdPerception(calibration, color=self.cube_color)
             if self._perception_mode == "object":
-                lines = self._rgbd.lines(depth, rgb)
+                lines = cast(list[str], self._rgbd.lines(depth, rgb))
                 return [*lines, *self._extension_lines(depth, rgb)]
-            return self._rgbd.lines(rgb, depth)
+            return cast(list[str], self._rgbd.lines(rgb, depth))
         return []
 
     def _extension_lines(self, depth: np.ndarray, rgb: np.ndarray | None) -> list[str]:
@@ -1361,81 +1489,28 @@ class IsaacSimEmbodiment:
         depth buffer and calibration, which the display-normalised observation
         image does not carry.
         """
-        from inspect_robots.tools import ToolLibrary, ToolResult
+        from inspect_robots.tools import ToolLibrary
 
         if not self._servo_skill or self._action_mode != "eef_abs":
             return ToolLibrary()
 
-        from inspect_robots_isaacsim.grasp_skill import (
-            ServoGraspSkill,
-            servo_grasp_tool,
-            set_roi_tool,
-        )
-        from inspect_robots_isaacsim.object_perception import ObjectPerception
+        from inspect_robots_grasping import build_grasp_tools
 
-        def run(args: dict[str, Any], observation: Any) -> Any:
-            for name, (source, _near, _far) in _DEPTH_STREAMS.items():
-                depth = self._last_depth.get(name)
-                if depth is None:
-                    continue
-                if self._servo_skill_obj is None:
-                    spec = next(
-                        (c for c in self.info.observation_space.cameras if c.name == source),
-                        None,
-                    )
-                    if spec is None:
-                        return ToolResult(error="servo_grasp: camera spec unavailable")
-                    calibration = self._camera_calibration(source, spec.width, spec.height)
-                    if calibration is None:
-                        return ToolResult(error="servo_grasp: camera calibration unavailable")
-                    self._servo_perception = ObjectPerception(
-                        calibration,
-                        table_z=self._servo_table_z,
-                        roi=self._servo_roi,
-                        z_max=self._servo_z_max,
-                    )
-                    self._servo_skill_obj = ServoGraspSkill(self._servo_perception)
-                eef = observation.state.get("eef")
-                if eef is None:
-                    return ToolResult(error="servo_grasp: no eef state in the observation")
-                grasp_yaw = args.get("grasp_yaw")
-                return self._servo_skill_obj.align_burst(
-                    depth,
-                    np.asarray(eef, dtype=np.float64),
-                    args.get("grasp_height"),
-                    grasp_offset=(
-                        float(args.get("grasp_offset_x") or 0.0),
-                        float(args.get("grasp_offset_y") or 0.0),
-                    ),
-                    grasp_yaw=None if grasp_yaw is None else float(grasp_yaw),
-                    blob=int(args.get("blob") or 0),
-                )
-            return ToolResult(error="servo_grasp: no metric depth available yet")
-
-        def set_roi_run(args: dict[str, Any], observation: Any) -> Any:
-            try:
-                window = (
-                    float(args["x_min"]),
-                    float(args["x_max"]),
-                    float(args["y_min"]),
-                    float(args["y_max"]),
-                )
-            except (KeyError, TypeError, ValueError) as exc:
-                return ToolResult(error=f"set_roi: need numeric x_min/x_max/y_min/y_max ({exc!r})")
-            applied = self.set_search_roi(window)
-            if applied is None:
-                bound = "the reachable workspace" if self._servo_workspace else "the frame"
-                return ToolResult(
-                    error=f"set_roi: {window} collapses outside {bound}; widen or re-centre it"
-                )
-            return ToolResult(
-                note=(
-                    f"set_roi: search window -> x {applied[0]:.3f}-{applied[1]:.3f}, "
-                    f"y {applied[2]:.3f}-{applied[3]:.3f} m; re-read the object lines"
-                )
+        declared = {camera.name for camera in self.info.observation_space.cameras}
+        for name, (source, _near, _far) in _DEPTH_STREAMS.items():
+            if name not in declared or source not in declared:
+                continue
+            spec = next(c for c in self.info.observation_space.cameras if c.name == source)
+            return build_grasp_tools(
+                self,
+                camera_name=name,
+                width=spec.width,
+                height=spec.height,
+                table_z=self._servo_table_z,
+                roi=self._servo_roi,
+                z_max=self._servo_z_max,
             )
-
-        return ToolLibrary([servo_grasp_tool(run), set_roi_tool(set_roi_run)])
+        return ToolLibrary()
 
     def _joint_state(self, group: Any, key: str) -> np.ndarray:
         """Concatenate the arm joint positions with a normalized gripper fraction.
@@ -1519,16 +1594,17 @@ class IsaacSimEmbodiment:
     def _expand_eef_action(self, data: np.ndarray) -> np.ndarray:
         """Expand the 6-D ``[x, y, z, yaw, pitch, grip]`` command into Isaac's 8-D action.
 
-        Isaac's IK action term commands the ``panda_hand`` body, while the task
-        observations report the ``ee_frame`` point (hand + a fixed hand-frame
-        offset). Subtract that offset — rotated by the commanded orientation —
-        from the commanded point so the *observed* eef converges to the commanded
-        x/y/z. The orientation is the top-down grasp pose rotated about world +z
-        by the policy's ``yaw``, then about world +y by its ``pitch``: the yaw
-        lets the jaws align to the cube's faces, the pitch tilts a held object
-        (pouring). The trailing gripper fraction is mapped to Isaac's binary
-        close/open in step(). A legacy 5-D ``[x, y, z, yaw, grip]`` command is
-        still accepted and plays with pitch held at zero.
+        Isaac's IK action term is installed with ``body_offset`` equal to the
+        task's ``ee_frame`` offset, so its action xyz is already expressed in the
+        frame the observations report and is passed through unchanged. (An earlier
+        revision also subtracted that offset here; the IK term then applied it a
+        second time, and every move landed one hand-length -- 103.4 mm -- short
+        along the grasp axis.) The orientation is the top-down grasp pose rotated
+        about world +z by the policy's ``yaw``, then about world +y by its
+        ``pitch``: the yaw lets the jaws align to the cube's faces, the pitch
+        tilts a held object (pouring). The trailing gripper fraction is mapped to
+        Isaac's binary close/open in step(). A legacy 5-D ``[x, y, z, yaw, grip]``
+        command is still accepted and plays with pitch held at zero.
         """
         pos = np.asarray(data[:3], dtype=np.float64)
         if len(data) >= 6:
@@ -1546,8 +1622,7 @@ class IsaacSimEmbodiment:
         if base is None:  # step before reset cannot happen; stay safe anyway
             base = _EEF_TOP_DOWN_QUAT_XYZW
         quat = _quat_mul_xyzw(_pitch_quat_xyzw(pitch), _quat_mul_xyzw(_yaw_quat_xyzw(yaw), base))
-        hand_pos = pos - _quat_rotate_xyzw(quat, _EE_FRAME_HAND_OFFSET)
-        return np.concatenate([hand_pos, quat, grip]).astype(np.float32)
+        return np.concatenate([pos, quat, grip]).astype(np.float32)
 
     def _read_success(self, info: Any, terminated: Any) -> bool:
         value = _info_value(info, self.success_info_key)
@@ -1654,10 +1729,12 @@ def _yaw_quat_xyzw(yaw: float) -> np.ndarray:
 def _pitch_quat_xyzw(pitch: float) -> np.ndarray:
     """Pure rotation about world +y by ``pitch`` radians, as (x, y, z, w).
 
-    Positive pitch rotates the top-down hand's down axis toward world -x (the
-    arm side). A cup held in the jaws opens along the hand's UP axis, so the
-    same tilt empties it toward world +x, away from the robot: the receiving
-    bowl belongs at larger x than the pads, not smaller.
+    The hand's down axis ends up at (-sin pitch, 0, -cos pitch) and a cup held in
+    the jaws opens the other way, along (sin pitch, 0, cos pitch). So a positive
+    pitch empties the cup toward world +x (the receiving bowl belongs at larger
+    x) and a negative pitch empties it toward -x, arm-side (the bowl belongs at
+    smaller x). The same sign also sets a horizontal grasp's approach direction:
+    +pi/2 comes in along -x, -pi/2 along +x.
     """
     half = float(pitch) / 2.0
     return np.array([0.0, np.sin(half), 0.0, np.cos(half)], dtype=np.float64)

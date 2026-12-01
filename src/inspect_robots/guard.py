@@ -16,6 +16,7 @@ intervention.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Protocol, get_args, runtime_checkable
@@ -137,10 +138,10 @@ _POSE_MODES = frozenset({"eef_abs_pose", "eef_delta_pose"})
 # _DISPLACEMENT_POSE_UNSAFE_ROT below).
 _ABSOLUTE_POSE_MODES = ABSOLUTE_CONTROL_MODES & _POSE_MODES
 _DISPLACEMENT_POSE_MODES = _POSE_MODES - _ABSOLUTE_POSE_MODES
-# Rotation reps that survive independent per-dimension clamping of an absolute
-# orientation (same set the EnsemblingActionManager accepts for per-dimension
-# averaging).
-_LIMITABLE_ROT = frozenset({"none", "rot6d"})
+# Rotation reps that survive semantics-aware limiting of an absolute
+# orientation. yaw_pitch wraps yaw to its shortest angular difference before
+# applying the per-dimension limit; pitch remains linear.
+_LIMITABLE_ROT = frozenset({"none", "rot6d", "yaw_pitch"})
 # Displacement pose modes carry rotation *deltas*, whose no-op is not the zero
 # vector for these reps (a quaternion identity is (1, 0, 0, 0); a rot6d
 # identity is (1, 0, 0, 0, 1, 0)). Clamping such a delta per dimension toward
@@ -218,8 +219,14 @@ class DeltaLimitGuard:
                 f"limiting it; only {sorted(_DISPLACEMENT_SAFE_ROT)} are safe here"
             )
         self._absolute = sem.control_mode in ABSOLUTE_CONTROL_MODES
+        self._yaw_index = None
+        if sem.rotation_repr == "yaw_pitch":
+            assert sem.dim_labels is not None  # validated by ActionSemantics
+            self._yaw_index = sem.dim_labels.index("yaw")
         dim = action_space.dim
         low, high = action_space.low, action_space.high
+        self._low = low
+        self._high = high
 
         explicit = (
             _validate_max_delta(max_delta, action_space.shape, dim)
@@ -318,12 +325,60 @@ class DeltaLimitGuard:
             else:
                 ref = np.asarray(reference, dtype=np.float64)
                 approved = np.clip(data, ref - self._delta, ref + self._delta)
+                if self._yaw_index is not None:
+                    approved_flat = approved.reshape(-1)
+                    ref_flat = ref.reshape(-1)
+                    data_flat = data.reshape(-1)
+                    delta_flat = self._delta.reshape(-1)
+                    yaw_delta = _shortest_angle(
+                        float(data_flat[self._yaw_index] - ref_flat[self._yaw_index])
+                    )
+                    max_yaw_delta = float(delta_flat[self._yaw_index])
+                    limited_yaw_delta = float(np.clip(yaw_delta, -max_yaw_delta, max_yaw_delta))
+                    if limited_yaw_delta == yaw_delta:
+                        # Preserve the caller's equivalent representation so an
+                        # approved action keeps its identity across the ±pi seam.
+                        approved_flat[self._yaw_index] = data_flat[self._yaw_index]
+                    else:
+                        approved_flat[self._yaw_index] = _yaw_in_bounds(
+                            float(ref_flat[self._yaw_index]) + limited_yaw_delta,
+                            self._low,
+                            self._high,
+                            self._yaw_index,
+                        )
             store[_LAST_APPROVED_KEY] = approved
         else:
             approved = np.clip(data, self._low, self._high)
         if np.array_equal(approved, data):
             return action
         return replace(action, data=approved, meta={**dict(action.meta), "delta_clamped": True})
+
+
+def _shortest_angle(delta: float) -> float:
+    """Return the representative of an angular difference in ``[-pi, pi)``."""
+    return (delta + math.pi) % (2.0 * math.pi) - math.pi
+
+
+def _yaw_in_bounds(
+    value: float,
+    low: npt.NDArray[np.floating[Any]] | None,
+    high: npt.NDArray[np.floating[Any]] | None,
+    index: int,
+) -> float:
+    """Choose an equivalent yaw inside finite action bounds when one exists."""
+    low_value = None if low is None else float(low.reshape(-1)[index])
+    high_value = None if high is None else float(high.reshape(-1)[index])
+    if low_value is not None and math.isfinite(low_value) and value < low_value:
+        value += 2.0 * math.pi * math.ceil((low_value - value) / (2.0 * math.pi))
+    if high_value is not None and math.isfinite(high_value) and value > high_value:
+        value -= 2.0 * math.pi * math.ceil((value - high_value) / (2.0 * math.pi))
+    # A narrow legal interval may contain no equivalent of the limited target.
+    # Hold its nearest endpoint rather than emitting an out-of-bounds command.
+    if low_value is not None and math.isfinite(low_value):
+        value = max(value, low_value)
+    if high_value is not None and math.isfinite(high_value):
+        value = min(value, high_value)
+    return value
 
 
 def _validate_max_delta(

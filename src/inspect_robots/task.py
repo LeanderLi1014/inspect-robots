@@ -86,6 +86,8 @@ class Task:
     metadata: Mapping[str, Any] = field(default_factory=dict)
     max_seconds: float | None = field(default=None, kw_only=True)
     rubrics: Sequence[Rubric] = field(default=(), kw_only=True)
+    # embodiment 必须在 reset 前显式声明的能力; 空集保持旧任务兼容。
+    required_capabilities: frozenset[str] = field(default_factory=frozenset, kw_only=True)
 
     def __post_init__(self) -> None:
         if (self.scorer is None) == (not self.rubrics):
@@ -95,6 +97,14 @@ class Task:
                 "for one rubric per scorer"
             )
         check_unique(self.rubrics, f"Task {self.name!r}")
+        if not isinstance(self.required_capabilities, frozenset) or any(
+            not isinstance(capability, str) or not capability
+            for capability in self.required_capabilities
+        ):
+            raise ConfigError(
+                f"Task {self.name!r}: required_capabilities must be a frozenset of "
+                "non-empty capability names"
+            )
         if (self.max_steps is None) == (self.max_seconds is None):
             raise ConfigError(
                 f"Task {self.name!r}: declare exactly one of max_steps or max_seconds"

@@ -8,6 +8,7 @@ calling reset() without Isaac fails with a clear, actionable error.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -439,6 +440,7 @@ class _FakeEnvCfg:
     def __init__(self) -> None:
         self.debug_vis = True
         self.observations = _FakeObservationsCfg()
+        self.actions: Any = SimpleNamespace()
 
 
 def _install_fake_isaac_lab_modules(
@@ -537,21 +539,22 @@ def test_inject_camera_wires_camera_into_cfg(monkeypatch: pytest.MonkeyPatch) ->
     import sys
     import types
 
-    recorded: dict[str, Any] = {}
+    recorded: dict[str, Any] = {"camera_cfgs": []}
 
     def fake_camera_cfg(**kwargs: Any) -> object:
         recorded["camera_cfg"] = kwargs
+        recorded["camera_cfgs"].append(kwargs)
         return object()
 
     def fake_offset_cfg(**kwargs: Any) -> object:
         recorded["offset"] = kwargs
-        return object()
+        return kwargs
 
     fake_camera_cfg.OffsetCfg = fake_offset_cfg  # type: ignore[attr-defined]
 
     def fake_pinhole(**kwargs: Any) -> object:
         recorded["pinhole"] = kwargs
-        return object()
+        return kwargs
 
     def fake_obs_term(**kwargs: Any) -> object:
         recorded["obs_term"] = kwargs
@@ -602,13 +605,33 @@ def test_inject_camera_wires_camera_into_cfg(monkeypatch: pytest.MonkeyPatch) ->
     assert recorded["camera_cfg"]["width"] == 224
     assert recorded["obs_term"]["func"] is fake_image_fn
 
+    from inspect_robots_isaacsim.embodiment import _CAMERA_RIG
+
+    overrides = {"near_rgb": {"pos": (0.66, 0.42, 0.30), "rot": (0.5, 0.5, 0.5, 0.5)}}
+    scoped = IsaacSimEmbodiment(
+        cameras=(("base_rgb", 512, 512, 3), ("near_rgb", 512, 512, 3)),
+        camera_rig_overrides=overrides,
+    )
+    overrides["near_rgb"]["pos"] = (9.0, 9.0, 9.0)
+    recorded["camera_cfgs"].clear()
+    scoped._inject_camera(cfg)
+    base_cfg, near_cfg = recorded["camera_cfgs"]
+    assert base_cfg["offset"]["pos"] == _CAMERA_RIG["base_rgb"]["pos"]
+    assert base_cfg["offset"]["rot"] == _CAMERA_RIG["base_rgb"]["rot"]
+    assert near_cfg["offset"]["pos"] == (0.66, 0.42, 0.30)
+    assert near_cfg["offset"]["rot"] == (0.5, 0.5, 0.5, 0.5)
+    # Partial overrides inherit the lens, and never mutate the shared default.
+    assert near_cfg["spawn"]["focal_length"] == _CAMERA_RIG["near_rgb"]["focal_length"]
+    assert _CAMERA_RIG["near_rgb"]["pos"] == (0.86, 0.0, 0.225)
+    assert IsaacSimEmbodiment()._camera_rig_overrides == {}
+
 
 # --------------------------------------------------------------------------- #
 # eef_abs mode: absolute Cartesian control via Isaac's differential-IK tasks
 # --------------------------------------------------------------------------- #
 _EEF_SEM = ActionSemantics(
     control_mode="eef_abs_pose",
-    rotation_repr="none",
+    rotation_repr="yaw_pitch",
     gripper="binary",
     frame="base",
     dim_labels=("x", "y", "z", "yaw", "pitch", "gripper"),
@@ -623,13 +646,13 @@ def test_info_describes_franka_eef_abs() -> None:
     sem = space.semantics
     assert sem is not None
     assert sem.control_mode == "eef_abs_pose"
-    assert sem.rotation_repr == "none"
+    assert sem.rotation_repr == "yaw_pitch"
     assert sem.gripper == "binary"
     assert sem.dim_labels == ("x", "y", "z", "yaw", "pitch", "gripper")
     low = space.low
     high = space.high
     assert low is not None and high is not None
-    assert np.allclose(low, [0.15, -0.45, 0.0, -np.pi / 2, 0.0, 0.0])
+    assert np.allclose(low, [0.15, -0.45, 0.0, -np.pi / 2, -2.2, 0.0])
     assert np.allclose(high, [0.75, 0.45, 0.6, np.pi / 2, 2.2, 1.0])
     # One shape-matching reference field for the move_to tool plus the raw
     # finger pair; no eef_quat (a second (4,) field would be ambiguous) and no
@@ -643,6 +666,157 @@ def test_info_describes_franka_eef_abs() -> None:
 def test_rejects_unknown_action_mode() -> None:
     with pytest.raises(ValueError, match="action_mode"):
         IsaacSimEmbodiment(action_mode="joint_vel")
+
+
+def _install_fake_ik_modules(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[type[Any], type[Any]]:
+    """Install the Isaac configuration classes used by Cartesian action wiring."""
+    import sys
+    import types
+
+    class _OffsetCfg:
+        def __init__(self, pos: tuple[float, float, float] = (0.0, 0.0, 0.0)) -> None:
+            self.pos = pos
+            self.rot = (0.0, 0.0, 0.0, 1.0)
+
+    class _ControllerCfg:
+        def __init__(
+            self,
+            *,
+            command_type: str = "position",
+            use_relative_mode: bool = False,
+            ik_method: str = "dls",
+            ik_params: dict[str, float] | None = None,
+        ) -> None:
+            self.command_type = command_type
+            self.use_relative_mode = use_relative_mode
+            self.ik_method = ik_method
+            self.ik_params = ik_params
+
+    class _IKActionCfg:
+        OffsetCfg = _OffsetCfg
+
+        def __init__(
+            self,
+            *,
+            asset_name: str = "robot",
+            joint_names: list[str] | None = None,
+            body_name: str = "wrong_body",
+            body_offset: Any = None,
+            controller: Any = None,
+            scale: float = 1.0,
+        ) -> None:
+            self.asset_name = asset_name
+            self.joint_names = joint_names or []
+            self.body_name = body_name
+            self.body_offset = body_offset
+            self.controller = controller
+            self.scale = scale
+
+    modules = {
+        "isaaclab": types.ModuleType("isaaclab"),
+        "isaaclab.controllers": types.ModuleType("isaaclab.controllers"),
+        "isaaclab.envs": types.ModuleType("isaaclab.envs"),
+        "isaaclab.envs.mdp": types.ModuleType("isaaclab.envs.mdp"),
+        "isaaclab.envs.mdp.actions": types.ModuleType("isaaclab.envs.mdp.actions"),
+    }
+    controller_module = types.ModuleType("isaaclab.controllers.differential_ik_cfg")
+    controller_module.DifferentialIKControllerCfg = _ControllerCfg  # type: ignore[attr-defined]
+    action_module = types.ModuleType("isaaclab.envs.mdp.actions.actions_cfg")
+    action_module.DifferentialInverseKinematicsActionCfg = _IKActionCfg  # type: ignore[attr-defined]
+    modules[controller_module.__name__] = controller_module
+    modules[action_module.__name__] = action_module
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    return _IKActionCfg, _ControllerCfg
+
+
+def test_eef_abs_aligns_existing_ik_action(monkeypatch: pytest.MonkeyPatch) -> None:
+    ik_type, controller_type = _install_fake_ik_modules(monkeypatch)
+    controller = controller_type(
+        command_type="position",
+        use_relative_mode=True,
+        ik_method="pinv",
+        ik_params={"k_val": 0.8},
+    )
+    existing = ik_type(controller=controller, scale=0.5)
+    cfg = SimpleNamespace(actions=SimpleNamespace(arm_action=existing))
+
+    IsaacSimEmbodiment(action_mode="eef_abs")._configure_eef_action(cfg)
+
+    assert cfg.actions.arm_action is existing
+    assert existing.body_name == "panda_hand"
+    assert existing.body_offset.pos == (0.0, 0.0, 0.1034)
+    assert existing.body_offset.rot == (0.0, 0.0, 0.0, 1.0)
+    assert existing.scale == 1.0
+    assert controller.command_type == "pose"
+    assert controller.use_relative_mode is False
+    assert controller.ik_method == "dls"
+    assert controller.ik_params == {"k_val": 0.8, "lambda_val": 0.05}
+
+
+def test_eef_abs_replaces_joint_action_using_explicit_or_task_joint_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ik_type, _ = _install_fake_ik_modules(monkeypatch)
+    joint_action = SimpleNamespace(asset_name="franka", joint_names=["panda_joint.*"])
+    cfg: dict[str, Any] = {"actions": {"arm_action": joint_action}}
+
+    IsaacSimEmbodiment(action_mode="eef_abs")._configure_eef_action(cfg)
+
+    configured = cfg["actions"]["arm_action"]
+    assert isinstance(configured, ik_type)
+    assert configured.asset_name == "franka"
+    assert configured.joint_names == ["panda_joint.*"]
+    assert configured.body_name == "panda_hand"
+    assert configured.body_offset.pos == (0.0, 0.0, 0.1034)
+    assert configured.controller.command_type == "pose"
+    assert configured.controller.use_relative_mode is False
+    assert configured.controller.ik_method == "dls"
+    assert configured.controller.ik_params == {"lambda_val": 0.05}
+
+    wildcard_action = SimpleNamespace(asset_name="franka", joint_names=[".*"])
+    explicit_cfg = SimpleNamespace(actions=SimpleNamespace(arm_action=wildcard_action))
+    IsaacSimEmbodiment(
+        action_mode="eef_abs", eef_joint_names=("panda_joint1", "panda_joint2")
+    )._configure_eef_action(explicit_cfg)
+    assert explicit_cfg.actions.arm_action.joint_names == ["panda_joint1", "panda_joint2"]
+
+
+@pytest.mark.parametrize("joint_names", [None, [".*"]])
+def test_eef_abs_rejects_ambiguous_arm_joints(
+    monkeypatch: pytest.MonkeyPatch, joint_names: list[str] | None
+) -> None:
+    _install_fake_ik_modules(monkeypatch)
+    cfg = SimpleNamespace(
+        actions=SimpleNamespace(arm_action=SimpleNamespace(joint_names=joint_names))
+    )
+    with pytest.raises(ValueError, match="eef_joint_names"):
+        IsaacSimEmbodiment(action_mode="eef_abs")._configure_eef_action(cfg)
+
+
+def test_eef_abs_requires_an_arm_action(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_fake_ik_modules(monkeypatch)
+    with pytest.raises(ValueError, match="no actions config"):
+        IsaacSimEmbodiment(action_mode="eef_abs")._configure_eef_action(SimpleNamespace())
+
+
+def test_ensure_env_installs_ik_before_making_joint_task(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ik_type, _ = _install_fake_ik_modules(monkeypatch)
+    calls, fake_cfg = _install_fake_isaac_lab_modules(monkeypatch)
+    fake_cfg.actions = SimpleNamespace(
+        arm_action=SimpleNamespace(asset_name="franka", joint_names=["panda_joint.*"])
+    )
+    emb = IsaacSimEmbodiment(task_id="Isaac-Lift-Cube-Franka-v0", action_mode="eef_abs", cameras=())
+    monkeypatch.setattr(emb, "_ensure_app", lambda: None)
+
+    emb._ensure_env()
+
+    assert isinstance(calls["gym_make"][1].actions.arm_action, ik_type)
+    assert calls["gym_make"][1].actions.arm_action.controller.ik_params == {"lambda_val": 0.05}
 
 
 def test_compatible_with_eef_policy() -> None:
@@ -695,11 +869,11 @@ def test_step_expands_eef_action_and_maps_gripper() -> None:
     assert len(fake.seen) == 1
     sent = fake.seen[0]
     assert sent.shape == (8,)
-    # Reset fixes the top-down grasp quat (1,0,0,0) (x,y,z,w): 180 deg about x
-    # maps hand +z -> world -z, so the hand-offset compensation ADDS 0.1034 to
-    # the commanded z (hand sits above the observed ee point). yaw=0 keeps it.
+    # Reset fixes the top-down grasp quat (1,0,0,0) (x,y,z,w). The IK term carries
+    # body_offset=(0,0,0.1034), so the action's xyz is already expressed in the
+    # ee_frame the task observes: the commanded point goes out unchanged.
     # A legacy 5-D command (no pitch dim) plays upright.
-    assert np.allclose(sent[:3], [0.4, 0.05, 0.15 + 0.1034], atol=1e-6)
+    assert np.allclose(sent[:3], [0.4, 0.05, 0.15], atol=1e-6)
     assert np.allclose(sent[3:7], [1.0, 0.0, 0.0, 0.0])  # top-down (x,y,z,w)
     assert sent[7] == -1.0  # fraction 0.3 <= close threshold: binary close
     assert result.observation.state["eef"].shape == (6,)
@@ -708,7 +882,7 @@ def test_step_expands_eef_action_and_maps_gripper() -> None:
     assert "cube_positions" not in result.observation.state
 
 
-def test_expand_eef_action_rotates_hand_offset() -> None:
+def test_expand_eef_action_passes_commanded_point_through() -> None:
     from inspect_robots_isaacsim.embodiment import (
         _EEF_TOP_DOWN_QUAT_XYZW,
         _quat_mul_xyzw,
@@ -717,19 +891,20 @@ def test_expand_eef_action_rotates_hand_offset() -> None:
     )
 
     emb = IsaacSimEmbodiment(action_mode="eef_abs")
-    # No reset: the base orientation falls back to the canonical top-down pose,
-    # whose 180 deg about x maps z -> -z, so the compensation ADDS 0.1034.
+    # The IK term's body_offset already moves the action into the observed
+    # ee_frame, so no command-side offset may be applied: subtracting the hand
+    # offset here delivered every move 103.4 mm short along the grasp axis.
     expanded = emb._expand_eef_action(np.array([0.5, 0.0, 0.2, 0.0, 0.9]))
-    assert np.allclose(expanded[:3], [0.5, 0.0, 0.2 + 0.1034], atol=1e-6)
+    assert np.allclose(expanded[:3], [0.5, 0.0, 0.2], atol=1e-6)
     assert np.allclose(expanded[3:7], [1.0, 0.0, 0.0, 0.0])
     # The gripper fraction passes through here; step() maps it to the binary
     # close/open command.
     assert np.isclose(float(expanded[7]), 0.9)
     # A commanded yaw rotates the jaws about world +z on top of the top-down
-    # pose; Rz leaves the z offset unchanged, so the compensation stays +0.1034.
+    # pose; it must not shift the commanded point either.
     yaw = np.pi / 2
     expanded = emb._expand_eef_action(np.array([0.5, 0.0, 0.2, yaw, 0.9]))
-    assert np.allclose(expanded[:3], [0.5, 0.0, 0.2 + 0.1034], atol=1e-6)
+    assert np.allclose(expanded[:3], [0.5, 0.0, 0.2], atol=1e-6)
     # Rz(90)@R_topdown is a 180 deg rotation about (1,1,0)/sqrt2 -> quat (s,s,0,0).
     s = np.sqrt(0.5)
     assert np.allclose(expanded[3:7], [s, s, 0.0, 0.0], atol=1e-6)
@@ -756,14 +931,51 @@ def test_expand_eef_action_pitch_tilts_toward_arm() -> None:
 
     emb = IsaacSimEmbodiment(action_mode="eef_abs")
     # 90 deg pitch about world +y points the hand's grasp axis (its +z, which
-    # is straight down at pitch 0) at world -x (the arm side): that is the pour
-    # direction the run scripts place the bowl in.
+    # is straight down at pitch 0) at world -x (the arm side).
     expanded = emb._expand_eef_action(np.array([0.5, 0.0, 0.3, 0.0, np.pi / 2, 1.0]))
     down = _quat_rotate_xyzw(expanded[3:7].astype(np.float64), np.array([0.0, 0.0, 1.0]))
     assert np.allclose(down, [-1.0, 0.0, 0.0], atol=1e-6)
-    # The hand-offset compensation follows the tilted quat: the ee point leads
-    # the hand by 0.1034 m along the (now horizontal, -x) hand z axis.
-    assert np.allclose(expanded[:3], [0.5 + 0.1034, 0.0, 0.3], atol=1e-6)
+    # The commanded point is the ee_frame itself, whatever the tilt: no offset
+    # may be rotated in or subtracted, or the grasp lands a hand-length off.
+    assert np.allclose(expanded[:3], [0.5, 0.0, 0.3], atol=1e-6)
+
+
+def test_expand_eef_action_negative_pitch_approaches_along_plus_x() -> None:
+    from inspect_robots_isaacsim.embodiment import _quat_rotate_xyzw
+
+    emb = IsaacSimEmbodiment(action_mode="eef_abs")
+    # The pour's mirror pose: -90 deg points the grasp axis toward world +x, so
+    # the open hand approaches the cup from the arm side. A cup held UPRIGHT in
+    # this grip pours toward +x between level and vertical, which is where the
+    # receiver sits.
+    expanded = emb._expand_eef_action(np.array([0.5, 0.0, 0.3, 0.0, -np.pi / 2, 1.0]))
+    grasp_axis = _quat_rotate_xyzw(expanded[3:7].astype(np.float64), np.array([0.0, 0.0, 1.0]))
+    assert np.allclose(grasp_axis, [1.0, 0.0, 0.0], atol=1e-6)
+    assert np.allclose(expanded[:3], [0.5, 0.0, 0.3], atol=1e-6)
+
+
+def test_camera_calibration_resolves_a_depth_stream_to_its_sensor() -> None:
+    """``base_depth`` is a view of the ``base_rgb`` sensor, not a scene entity.
+
+    ``contribute_tools`` hands the servo tool the declared stream name, so a
+    calibration request under that name must find the shared physical camera.
+    Looking the stream name up in the scene raised KeyError, which made
+    ``servo_grasp`` refuse every call with "camera calibration unavailable".
+    """
+    emb = IsaacSimEmbodiment(action_mode="eef_abs")
+    camera = SimpleNamespace(
+        data=SimpleNamespace(
+            pos_w=SimpleNamespace(torch=np.array([[1.0, 0.0, 0.4]])),
+            quat_w_ros=SimpleNamespace(torch=np.array([[-0.61237, -0.61237, 0.35355, 0.35355]])),
+            intrinsic_matrices=SimpleNamespace(torch=np.zeros((1, 3, 3))),
+        )
+    )
+    emb._env = SimpleNamespace(unwrapped=SimpleNamespace(scene={"base_rgb": camera}))
+
+    for name in ("base_rgb", "base_depth"):
+        calibration = emb._camera_calibration(name, 512, 512)
+        assert calibration is not None, name
+        assert calibration.fx > 0.0
 
 
 def test_pitch_yaw_readback_round_trip() -> None:

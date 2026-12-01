@@ -1007,7 +1007,7 @@ def test_info_declares_spaces_semantics_capabilities_and_lazy_network() -> None:
     assert fields["joint_pos"].shape == (3,)
     assert fields["gripper"].shape == (1,)
     assert fields["eef_pose"].shape == (7,)
-    assert info.capabilities == frozenset({"self_paced", "resettable"})
+    assert info.capabilities == frozenset({"self_paced", "resettable", "rgb", "eef_pose_feedback"})
     assert info.control_hz == 20.0
     assert info.is_simulated
     assert info.supported_setups == info.supported_target_kinds == frozenset()

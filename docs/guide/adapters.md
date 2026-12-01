@@ -204,7 +204,7 @@ def test_evaluation_interface() -> None:
 | `bounds` | Finite `low`/`high` on every dim. Without them the bounds clamp is skipped and no default delta limit can be derived. |
 | `dim_labels` | Every dim is named (`("left_j0", ..., "right_gripper")`), uniquely. The agent moves joints by these names. |
 | `state_alignment` | Absolute-target modes (`joint_pos`, `eef_abs_pose`) declare exactly one `StateSpec` field with `shape == (action_dim,)`: the proprioceptive reference the agent interpolates from. |
-| `guardrails` | `DeltaLimitGuard(action_space)` constructs. This catches absolute pose modes (`eef_abs_pose`) whose rotation representation cannot be clamped per dimension (`quat_*`, `axis_angle`, `euler_xyz`; use `none` or `rot6d`), and displacement pose modes (`eef_delta_pose`) whose rotation representation's identity is not the zero vector (`quat_*`, `rot6d`; use `none`, `axis_angle`, or `euler_xyz`). |
+| `guardrails` | `DeltaLimitGuard(action_space)` constructs. This catches absolute pose modes (`eef_abs_pose`) whose rotation representation cannot be limited safely (`quat_*`, `axis_angle`, `euler_xyz`; use `none`, `rot6d`, or `yaw_pitch`). `yaw_pitch` requires named `yaw` and `pitch` dimensions and applies the shortest angular difference to yaw. Displacement pose modes (`eef_delta_pose`) whose rotation representation's identity is not the zero vector (`quat_*`, `rot6d`) are also rejected; use `none`, `axis_angle`, or `euler_xyz`. |
 | `policy_interface` | From `check_policy_interfaces`: no two embodiments share both a `morphology` and a policy interface. |
 | `evaluation_interface` | From `check_evaluation_interface`: `health`, `home` and `park` take no arguments and `prepare_trial` takes the scene. |
 

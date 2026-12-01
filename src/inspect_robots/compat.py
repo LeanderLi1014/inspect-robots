@@ -180,11 +180,27 @@ def check_compatibility(
         )
 
     if task is not None:
+        _check_task_capabilities(task, embodiment, issues)
         _check_task_horizon(task, embodiment, issues)
         _check_scenes_realizable(task, embodiment, issues)
         _check_refusal_path(task, policy, issues)
 
     return report
+
+
+def _check_task_capabilities(task: Task, embodiment: Embodiment, issues: list[CompatIssue]) -> None:
+    """Require every capability named by the task before any reset or motion."""
+    missing = task.required_capabilities - embodiment.info.capabilities
+    if missing:
+        names = ", ".join(sorted(missing))
+        issues.append(
+            CompatIssue(
+                "error",
+                "task_capabilities",
+                f"task {task.name!r} requires capabilities [{names}], but embodiment "
+                f"{embodiment.info.name!r} does not declare them",
+            )
+        )
 
 
 def _check_refusal_path(task: Task, policy: Policy, issues: list[CompatIssue]) -> None:

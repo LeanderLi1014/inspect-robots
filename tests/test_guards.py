@@ -144,6 +144,100 @@ def test_absolute_first_action_passes_then_limits() -> None:
     assert out.meta.get("delta_clamped") is True
 
 
+def test_absolute_yaw_pitch_uses_shortest_yaw_delta_and_linear_pitch() -> None:
+    space = Box(
+        shape=(6,),
+        low=np.array([0.1, -0.3, 0.0, -np.pi, 0.0, 0.0]),
+        high=np.array([0.7, 0.3, 0.6, np.pi, 2.2, 1.0]),
+        semantics=ActionSemantics(
+            "eef_abs_pose",
+            rotation_repr="yaw_pitch",
+            dim_labels=("x", "y", "z", "yaw", "pitch", "gripper"),
+            max_step=(0.01, 0.01, 0.01, 0.1, 0.05, 0.01),
+        ),
+    )
+    guard = DeltaLimitGuard(space)
+    store: dict[str, object] = {}
+    guard.review(Action(data=np.array([0.5, 0.0, 0.2, 3.1, 0.4, 1.0])), store)
+
+    equivalent = Action(data=np.array([0.5, 0.0, 0.2, -3.1, 0.4, 1.0]))
+    assert guard.review(equivalent, store) is equivalent
+
+    out = guard.review(Action(data=np.array([0.7, 0.0, 0.2, -2.8, 1.0, 1.0])), store)
+    assert np.allclose(out.data, [0.51, 0.0, 0.2, -3.0, 0.45, 1.0])
+    assert out.meta.get("delta_clamped") is True
+
+
+def test_absolute_yaw_pitch_clamp_keeps_wrapped_result_in_bounds() -> None:
+    space = Box(
+        shape=(6,),
+        low=np.array([0.1, -0.3, 0.0, -np.pi, 0.0, 0.0]),
+        high=np.array([0.7, 0.3, 0.6, np.pi, 2.2, 1.0]),
+        semantics=ActionSemantics(
+            "eef_abs_pose",
+            rotation_repr="yaw_pitch",
+            dim_labels=("x", "y", "z", "yaw", "pitch", "gripper"),
+            max_step=(0.01, 0.01, 0.01, 0.05, 0.05, 0.01),
+        ),
+    )
+    guard = DeltaLimitGuard(space)
+    store: dict[str, object] = {}
+    guard.review(Action(data=np.array([0.5, 0.0, 0.2, 3.1, 0.4, 1.0])), store)
+
+    out = guard.review(Action(data=np.array([0.5, 0.0, 0.2, -2.8, 0.4, 1.0])), store)
+
+    assert np.allclose(out.data, [0.5, 0.0, 0.2, 3.1 + 0.05 - 2 * np.pi, 0.4, 1.0])
+    assert out.meta.get("delta_clamped") is True
+
+
+@pytest.mark.parametrize(
+    ("low", "high", "reference_yaw", "target_yaw", "expected_yaw"),
+    [
+        (None, None, -3.1, 2.8, -3.15),
+        (
+            np.full(6, -np.pi),
+            None,
+            -3.1,
+            2.8,
+            -3.15 + 2 * np.pi,
+        ),
+        (
+            None,
+            np.full(6, np.pi),
+            3.1,
+            -2.8,
+            3.15 - 2 * np.pi,
+        ),
+    ],
+)
+def test_absolute_yaw_pitch_clamp_handles_optional_bounds(
+    low: np.ndarray | None,
+    high: np.ndarray | None,
+    reference_yaw: float,
+    target_yaw: float,
+    expected_yaw: float,
+) -> None:
+    space = Box(
+        shape=(6,),
+        low=low,
+        high=high,
+        semantics=ActionSemantics(
+            "eef_abs_pose",
+            rotation_repr="yaw_pitch",
+            dim_labels=("x", "y", "z", "yaw", "pitch", "gripper"),
+            max_step=(0.01, 0.01, 0.01, 0.05, 0.05, 0.01),
+        ),
+    )
+    guard = DeltaLimitGuard(space)
+    store: dict[str, object] = {}
+    guard.review(Action(data=np.array([0.5, 0.0, 0.2, reference_yaw, 0.4, 1.0])), store)
+
+    out = guard.review(Action(data=np.array([0.5, 0.0, 0.2, target_yaw, 0.4, 1.0])), store)
+
+    assert np.allclose(out.data, [0.5, 0.0, 0.2, expected_yaw, 0.4, 1.0])
+    assert out.meta.get("delta_clamped") is True
+
+
 def test_absolute_identity_within_limit_and_reference_advances() -> None:
     guard = DeltaLimitGuard(_abs_space(), max_delta=0.5)
     store: dict[str, object] = {}

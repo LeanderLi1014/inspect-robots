@@ -109,7 +109,19 @@ Pass values as `-E key=value` arguments or as keyword arguments to
 | `gripper_low` | `None` | Native lower gripper command bound. Required with `gripper_topic`. |
 | `gripper_high` | `None` | Native upper gripper command bound. Required with `gripper_topic` and must exceed `gripper_low`. |
 | `gripper_closed_at` | `low` | `low` or `high`, identifying which native bound means closed. |
-| `eef_pose_topic` | `None` | Optional `geometry_msgs/PoseStamped` source for `eef_pose`. |
+| `eef_pose_topic` | `None` | Optional `geometry_msgs/PoseStamped` source for `eef_pose`. Required in Cartesian mode. |
+| `cartesian_command_topic` | `None` | Optional `geometry_msgs/PoseStamped` command topic. Selects 6-D absolute Cartesian control instead of joint control. |
+| `cartesian_frame` | `base` | Frame ID written to Cartesian commands. Extrinsics must map the camera optical frame into this base frame. |
+| `depth_topics` | none | Camera name to aligned `sensor_msgs/Image` metric-depth topic. Encoding must be `32FC1`; row padding is supported. |
+| `camera_info_topics` | none | Camera name to `sensor_msgs/CameraInfo` topic. Intrinsics come from `K`. |
+| `camera_to_base` | none | Offline camera-optical-frame to base extrinsics, as `camera=x,y,z,qw,qx,qy,qz`. Non-unit quaternions are normalized without scaling translation. |
+| `grasp_camera` | first depth camera | Camera used by the shared `servo_grasp` and `set_roi` tools. |
+| `servo_roi` | none | Initial base-frame search window `(x_min,x_max,y_min,y_max)`. |
+| `servo_workspace` | none | Hard base-frame workspace clamp `(x_min,x_max,y_min,y_max)` for search-window requests. |
+| `servo_table_z` | `0.0` | Table height used by metric-depth perception. |
+| `servo_z_max` | `None` | Optional maximum object height used by perception. |
+| `home_service` | `None` | Explicit service invoked by `home()`. No motion is synthesized when unset. |
+| `park_service` | `None` | Explicit service invoked by `park()`. No motion is synthesized when unset. |
 | `cameras` | none | Camera name to compressed topic and resolution. Compact form: `wrist:/camera/compressed:640x480`. |
 | `control_hz` | `10.0` | Command rate. The adapter sleep-gates each arm publish to this rate. |
 | `fresh_obs_timeout_s` | `2/control_hz` | Maximum step-time wait for a sequence-newer joint-state message. |
@@ -125,7 +137,10 @@ Pass values as `-E key=value` arguments or as keyword arguments to
 
 Arm bounds and gripper bounds form the action `Box`, so the default Inspect
 Robots clamp and delta-limit guardrails can reject unsafe policy output before
-it reaches rosbridge.
+it reaches rosbridge. Capabilities are declared only when their configuration is
+complete. For example, metric depth and calibration are advertised only for
+configured depth and CameraInfo streams, and grasp tools only when the shared
+provider has all required inputs.
 
 ## Controller mapping
 
@@ -179,6 +194,49 @@ operator when requested, and waits for newer messages with `obs_timeout_s`.
 If neither reset path is configured, the adapter warns once on the second
 reset because it cannot change the physical scene between trials. An operator
 confirmation on non-interactive stdin raises `EOFError` and halts the run.
+
+## RGB-D Cartesian grasping
+
+With `cartesian_command_topic`, the action becomes
+`[x, y, z, yaw, pitch, gripper]` with semantics
+`control_mode=eef_abs_pose`, `rotation_repr=yaw_pitch`, and a binary gripper.
+Roll is fixed at zero. Yaw follows the shortest angular path; pitch is linear.
+Commands use the rotation order `Ry(pitch) @ Rz(yaw)`. The adapter publishes
+`PoseStamped` commands and a separate
+gripper command; it requires exactly six action bounds and fresh end-effector
+feedback. `joint_pos` still follows `joints`, and measured gripper feedback is
+also exposed as normalized `state["gripper"]`.
+
+To contribute the shared `servo_grasp` and `set_roi` tools, configure an RGB
+camera plus its aligned metric-depth and CameraInfo topics, offline
+camera-to-base extrinsics, end-effector feedback, Cartesian commands, and a gripper.
+Camera names must match across the three camera maps. For example:
+
+```text
+-E cameras=wrist:/camera/color/compressed:640x480 \
+-E depth_topics=wrist:/camera/aligned_depth \
+-E camera_info_topics=wrist:/camera/color_info \
+-E camera_to_base=wrist=0.1,0.0,0.2,1,0,0,0 \
+-E eef_pose_topic=/franka/eef_pose \
+-E cartesian_command_topic=/franka/cartesian_command \
+-E cartesian_frame=base_link \
+-E gripper_topic=/franka/gripper_command \
+-E gripper_joint=finger_joint1 \
+-E gripper_low=0 -E gripper_high=0.08 \
+-E action_low=0.1,-0.5,0.0,-3.14,-3.14,0 \
+-E action_high=0.9,0.5,0.5,3.14,3.14,1
+```
+
+These values are placeholders, not a safe robot configuration. Replace every
+topic, frame, bound, and extrinsic with values validated against the actual robot.
+The stub-server tests exercise the wire protocol without hardware; they do not
+validate a physical controller, calibration, force limit, or emergency stop.
+
+`health()` checks configured streams without motion. `prepare_trial()` refuses a
+non-simulated trial unless `reset_service` or `operator_reset_confirm` is set.
+`home()` and `park()` only call explicitly configured services. Keep an independent
+hardware emergency stop and controller-level communication-loss behavior; this
+adapter does not implement either.
 
 ## Troubleshooting
 

@@ -20,7 +20,8 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "inspect-robots>=0.6",
+    "inspect-robots>=1.0.1",
+    "inspect-robots-grasping>=0.1",
     "numpy>=1.24",
     "websockets>=12",
     "pillow>=10",
@@ -38,6 +39,7 @@ Repository = "https://github.com/robocurve/inspect-robots"
 
 [tool.uv.sources]
 inspect-robots = { workspace = true }
+inspect-robots-grasping = { workspace = true }
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/inspect_robots_ros"]
@@ -49,7 +51,7 @@ include = ["src/inspect_robots_ros", "tests", "README.md"]
 extend = "../../pyproject.toml"
 
 [tool.ruff.lint.isort]
-known-first-party = ["inspect_robots", "inspect_robots_ros"]
+known-first-party = ["inspect_robots", "inspect_robots_ros", "inspect_robots_grasping"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["D1"]

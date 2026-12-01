@@ -62,6 +62,15 @@ def _grip_col(width: int) -> int:
     return _GRIP if width >= 6 else 4
 
 
+def _rotation_min_z(angle_path: npt.NDArray[np.float64], z_path: npt.NDArray[np.float64]) -> float:
+    """只取姿态实际变化的路段高度。排除后续固定姿态的下降。"""
+    changing = np.abs(np.diff(angle_path)) > 1e-9
+    if not changing.any():
+        return float(z_path.min())
+    rotating = np.r_[changing, False] | np.r_[False, changing]
+    return float(z_path[rotating].min())
+
+
 #: Stock stack scene entity -> block colour. Single source of truth for the
 #: perception segmentation and the prompt wording: switching the grasp target
 #: is just picking another key (the run script's TARGET_CUBE knob).
@@ -93,6 +102,9 @@ CLOSE_IN_PLACE_MAX_Z = 0.050
 CLOSE_IN_PLACE_TRAVEL = 0.005
 CLOSE_IN_PLACE_RISE = 0.005
 HOVER_MIN_Z = 0.10  # yaw may only be changed at hover height, jaws open
+HORIZONTAL_PITCH = 1.0  # |pitch| above this: the wrist works sideways, not top-down
+FOOTPRINT_PAD_MARGIN = 0.020  # pad sweep added to the vessel's half width
+DESCEND_DZ = 1e-3  # a path segment below -this dz counts as descending
 MAX_RAISE_PER_MOVE = 0.045  # staged raise while the cube is held (~4 cm per move)
 #: Yaw the governor accepts. A square is mod-90 symmetric, so 0.79 rad already covers
 #: every useful cube approach, and the arm's own yaw bound is a quarter turn, which a
@@ -109,6 +121,25 @@ YAW_LIMIT = math.pi / 2  # the embodiment's own yaw bound
 YAW_MOVE_TOLERANCE = 0.05  # readback lag makes a re-issued yaw differ slightly
 TILT_MIN_Z = 0.20  # a held object may only tilt this high: the rim sweeps down as it pours
 TILT_MOVE_TOLERANCE = 0.05  # same readback-lag grace as yaw
+HELD_TILT_STEP = 0.5  # max |pitch| per move while holding: a long sweep sags the wrist
+#: A commanded pitch the arm refused to deliver. A loaded wrist trails its setpoint by
+#: ~0.08 rad (compliance), so only a gap this big is a WALL rather than lag: run11
+#: (2026-12-01) held the cup at a measured -0.51 rad through five commands asked for
+#: -0.20 / -0.15 / -0.45 / -0.04 / -0.35, i.e. 0.16 to 0.47 rad of missing travel, with
+#: j5 pinned on its +2.897 limit and the cup stuck at ~40 deg of tilt. Pushing that
+#: axis again is how a whole pour window gets spent, so the governor names it once.
+PITCH_WALL_LAG = 0.12
+#: Yaw a HELD grasp may be corrected by, per move. Freezing it outright was wrong:
+#: the wrist rolls under the object's weight (j5/j6/j7 carry 12 Nm against 87 at the
+#: shoulder, and run8's pads drifted 0.42 rad of jaw yaw while the arm held a FIXED
+#: setpoint for three seconds - the drift needs no command). A rule that forbids
+#: turning while holding therefore forbids correcting the one error that grows on its
+#: own, and run8's first lift was refused for asking to undo 0.096 rad. A bounded
+#: step keeps the old protection (one long twist levers a grip out) while leaving the
+#: pads aimable.
+HELD_YAW_STEP = 0.25
+SAG_SETTLE_DZ = 0.04  # readback this far under the setpoint: lift before travelling
+PROTECTED_MIN_Z = 0.15  # the wrist stays above this inside a protected footprint
 
 # Finger-joint readings (each finger spans [0, 0.04] m; the gap is their sum).
 FINGER_EMPTY = 0.006  # closed on nothing
@@ -120,6 +151,17 @@ JAW_WINDOW = 0.030
 GRIP_WINDOW = 0.060
 SLIP_SAG = 0.012
 SLIP_DRIFT = 0.012
+#: A slip is MOTION inside the grip, not a displacement from where the object was
+#: caught. The offsets are wrist-relative, so a displacement can never be undone by
+#: moving the arm - yet run8's sensor latched at 3 cm and then reported SLIPPING for
+#: ~600 steps while the finger gap held steady at 46 mm, and the only cure offered was
+#: to set the cup down, which toppled it and ended the trial. Displacement still
+#: matters for "is it between the pads" (``_cube_in_jaw``); for "is it falling" the
+#: question is whether it is still moving, so the reference below re-arms whenever the
+#: object comes to rest in the grip. Per-observation stillness, not a rate: a settle
+#: under load is sub-0.1 mm per step, while a real slide is millimetres per step.
+SLIP_STILL_TOL = 0.0004  # m per observation below which the object is not moving
+SLIP_STILL_STEPS = 12  # consecutive still observations before the reference re-arms
 
 #: Reads the target cube's world pose as ``(x, y, z, yaw)``, or ``None``.
 CubeProbe = Callable[[], tuple[float, float, float, float] | None]
@@ -141,6 +183,14 @@ class GraspState:
     grip_dz: float | None = None
     #: cube-minus-hand lateral offset, captured when the latch armed.
     grip_dxy: tuple[float, float] | None = None
+    #: wrist pitch at latch arming, used to undo rigid-body rotation.
+    grip_pitch: float = 0.0
+    #: (lateral, down) the held object last came to rest at, on a still grip.
+    slip_ref: tuple[float, float] | None = None
+    #: (lateral, down) at the previous observation, for "is it still moving".
+    slip_prev: tuple[float, float] | None = None
+    #: Consecutive observations the object has not moved in the grip.
+    slip_still: int = 0
     blocked_opens: int = 0
 
 
@@ -166,6 +216,7 @@ class GraspGovernor:
         close_max_z: float = CLOSE_MAX_Z,
         close_in_place_max_z: float = CLOSE_IN_PLACE_MAX_Z,
         release_max_z: float = RELEASE_MAX_Z,
+        floor_z: float = 0.0,
     ) -> None:
         self.target_cube = target_cube
         self._echo = echo
@@ -183,14 +234,26 @@ class GraspGovernor:
         # The heights a close/release may be taken at travel with the wrist: a
         # quarter-turned wrist cannot reach the z a yaw=0 wrist reaches, and gates
         # below the arm's floor strand the trial (see CLOSE_MAX_Z).
-        self._close_max_z = close_max_z
-        self._close_in_place_max_z = close_in_place_max_z
-        self._release_max_z = release_max_z
+        # The surface every height gate is measured from. ``HOVER_MIN_Z``,
+        # ``TILT_MIN_Z``, ``PROTECTED_MIN_Z`` and the close/release gates are
+        # CLEARANCES ABOVE THE TABLE, not world z: on this rig the table sits at
+        # z=0 so the two are identical, but the same code has to run on a bench
+        # bolted at any height. A rig-specific world z is invisible from inside one
+        # simulation - it looks like a working rule right up to the moment the robot
+        # stands somewhere else - so the floor is a parameter and every gate is
+        # ``floor + clearance``.
+        self._floor_z = float(floor_z)
+        # Stored already offset, so the comparisons, the refusal text and the latch
+        # all speak world z - what the readback reports - without repeating it.
+        self._close_max_z = close_max_z + self._floor_z
+        self._close_in_place_max_z = close_in_place_max_z + self._floor_z
+        self._release_max_z = release_max_z + self._floor_z
         self._probe: CubeProbe | None = None
         self._state = GraspState()
         self._cube: tuple[float, float, float, float] | None = None
         self._cube_width_mm: float | None = None
         self._last_said: str | None = None
+        self._protected: list[tuple[float, float, float]] = []
 
     # ------------------------------------------------------------------ #
     # Wiring
@@ -199,8 +262,25 @@ class GraspGovernor:
         """Attach the privileged cube read (``None`` degrades to fingers only)."""
         self._probe = probe
 
+    def protect_footprint(self, x: float, y: float, radius_m: float) -> None:
+        """Keep the wrist out of a fixed obstacle's column (the receiving bowl).
+
+        The obstacle never moves on its own, so unlike the target cube its pose
+        is handed in once by the runner instead of being probed per step.
+        """
+        self._protected.append((float(x), float(y), float(radius_m)))
+
     def reset(self) -> None:
-        """Clear the latch and the calibration for a fresh trial."""
+        """Clear the latch and the calibration for a fresh trial.
+
+        The protected footprints SURVIVE: they are scene geometry, registered once
+        by the runner before the episode starts, while this method runs on every
+        ``reset``. Clearing them here made the bowl gate dead for the whole of
+        run11 - the runner calls ``protect_footprint`` once, ``eval`` then resets,
+        and the empty list meant the wrist was free to descend to z=0.115 inside
+        the bowl's column (it did, at step 985) even though the task notes promise
+        a refusal below z=0.15 there.
+        """
         self._state = GraspState()
         self._cube = None
         self._cube_width_mm = None
@@ -291,30 +371,26 @@ class GraspGovernor:
         return abs(lateral) <= self._jaw_window and abs(down) <= self._grip_window
 
     def _grip_offsets(self) -> tuple[float, float] | None:
-        """Where the object sits relative to a grip of THIS tilt: ``(lateral, down)``.
+        """Object-root motion relative to the grip, corrected for wrist rotation.
 
-        A held object hangs from the pads along the hand's own approach axis, so a
-        wrist tilted by ``p`` swings its physics root out by ``drop*sin p``
-        horizontally and pulls it up by ``drop*(1 - cos p)``. Measuring the offset
-        against the straight-down rest therefore calls a legitimate pour a lost
-        grip: run 18's 135 mm cup, tilted 0.75 rad on a 98 mm drop, read 80 mm
-        "off the jaw centre", the latch released mid-pour, and the empty-jaws rules
-        then refused every move the shut gripper was part of. Subtracting the
-        swing the tilt was always going to produce leaves only what actually moved
-        - the object sliding down the barrel, or a shove off the axis. The
-        baselines are captured when the latch arms, at an upright wrist, so before
-        then (and for the arming test itself) the correction is not applied.
+        The latch stores the complete root-to-wrist vector when it arms. A later
+        wrist pitch rotates that vector rigidly; subtracting the expected rotation
+        leaves only real sliding. This works for both a hanging top-down cup and a
+        side grasp whose root sits laterally as well as below the wrist.
         """
         cube, state = self._cube, self._state
         if cube is None:
             return None
-        lateral = math.hypot(cube[0] - state.x, cube[1] - state.y)
-        down = state.z - cube[2]
-        if state.grip_dz is not None:
-            drop = abs(state.grip_dz)
-            lateral -= drop * abs(math.sin(state.pitch))
-            down -= drop * abs(math.cos(state.pitch))
-        return lateral, down
+        dx, dy, dz = cube[0] - state.x, cube[1] - state.y, cube[2] - state.z
+        if state.grip_dz is not None and state.grip_dxy is not None:
+            angle = state.pitch - state.grip_pitch
+            cosine, sine = math.cos(angle), math.sin(angle)
+            base_x, base_z = state.grip_dxy[0], state.grip_dz
+            expected_x = cosine * base_x + sine * base_z
+            expected_z = -sine * base_x + cosine * base_z
+            dx -= expected_x
+            dz -= expected_z
+        return math.hypot(dx, dy), -dz
 
     def _update_hold(self) -> None:
         """Arm/release the latch and track slip while it is armed."""
@@ -326,30 +402,67 @@ class GraspGovernor:
                 cube = self._cube
                 state.grip_dz = None if cube is None else cube[2] - state.z
                 state.grip_dxy = None if cube is None else (cube[0] - state.x, cube[1] - state.y)
+                state.grip_pitch = state.pitch
+                state.slip_ref = None
+                state.slip_prev = None
+                state.slip_still = 0
                 self._say(
                     f"latch ARMED at z={state.z:.3f} (finger gap {self.gap_mm():.1f} mm): "
                     "the jaws will not open again above the table"
                 )
-            state.slipping = self._slipping()
+            self._track_slip()
         elif state.holding:
             state.holding = False
             state.slipping = False
             state.grip_dz = None
             state.grip_dxy = None
+            state.grip_pitch = state.pitch
+            state.slip_ref = None
+            state.slip_prev = None
+            state.slip_still = 0
             self._say(
                 f"latch RELEASED at z={state.z:.3f}: nothing is between the pads any more "
                 "(the cube escaped or was set down)"
             )
 
-    def _slipping(self) -> bool:
-        """True when the cube is sagging or drifting out of a latched grip."""
-        if self._cube is None or self._state.grip_dz is None:
-            return False
+    def _track_slip(self) -> None:
+        """Flag a held object that is still MOVING inside the grip.
+
+        The reference is the offset the object last settled at, not the offset it had
+        when the latch armed. Arming happens while the pads are still closing (run8
+        armed at a 59.2 mm gap for a 46 mm cup), and a firm squeeze seats the object a
+        few millimetres off that first read; a one-shot reference turns that one-off
+        seat - and any single slide that then settles - into a permanent SLIPPING that
+        no arm motion can clear, since the offsets are wrist-relative.
+        """
+        state = self._state
         offsets = self._grip_offsets()
-        if offsets is None:  # pragma: no cover - guarded above by the cube read
-            return False
+        if offsets is None:  # pragma: no cover - guarded by the latch condition
+            state.slipping = False
+            return
         lateral, down = offsets
-        return down > self._slip_sag or abs(lateral) > self._slip_drift
+        previous = state.slip_prev
+        if (
+            previous is not None
+            and max(abs(lateral - previous[0]), abs(down - previous[1])) <= SLIP_STILL_TOL
+        ):
+            state.slip_still += 1
+        else:
+            state.slip_still = 0
+        if state.slip_ref is None or state.slip_still >= SLIP_STILL_STEPS:
+            state.slip_ref = (lateral, down)
+            state.slip_still = 0
+        state.slip_prev = (lateral, down)
+        reference = state.slip_ref if state.slip_ref is not None else (lateral, down)
+        state.slipping = bool(
+            down - reference[1] > self._slip_sag or abs(lateral - reference[0]) > self._slip_drift
+        )
+        if state.slipping:
+            self._say(
+                f"slip: the object moved {1000 * (down - reference[1]):+.1f} mm down / "
+                f"{1000 * (lateral - reference[0]):+.1f} mm across in the grip since it "
+                f"last settled (gap {self.gap_mm():.1f} mm)"
+            )
 
     # ------------------------------------------------------------------ #
     # Layer 1: refuse a planned move before it costs a step
@@ -389,6 +502,25 @@ class GraspGovernor:
         # jaws are shut at z=0.215 ... a close is only allowed at z <= 0.115".
         closing = not opening and grip_start > GRIP_OPEN_FRACTION
 
+        # A loaded wrist that reads far below its setpoint is not where the path
+        # starts: something sagged, and the readback is where the held object
+        # actually is. Travelling or tilting from there drags it through whatever
+        # sits underneath. A pure z raise stays legal - that is the recovery.
+        sag = float(path[0, _Z]) - float(state.z)
+        travels = bool(
+            np.ptp(path[:, _X]) > 1e-9
+            or np.ptp(path[:, _Y]) > 1e-9
+            or np.ptp(yaw_path) > 1e-9
+            or np.ptp(pitch_path) > 1e-9
+        )
+        if state.holding and sag > SAG_SETTLE_DZ and travels:
+            return (
+                f"the wrist reads z={float(state.z):.3f}, {sag:.3f} m below this path's "
+                f"setpoint z={float(path[0, _Z]):.3f}: a previous move sagged it, and the "
+                "readback is where the held object actually is. Lift straight up (z only, in "
+                "the usual staged raises) until the readback catches up, then travel or tilt"
+            )
+
         if abs(yaw_end) > YAW_LIMIT + 1e-6:
             wrapped = _wrap_yaw(yaw_end)
             return (
@@ -398,30 +530,48 @@ class GraspGovernor:
             )
         if abs(yaw_end - yaw_start) > YAW_MOVE_TOLERANCE:
             if state.holding:
-                return (
-                    "the jaws hold the cube, so yaw is frozen: rotating in mid-grip levers it "
-                    "out. Lower it to the table (z <= 0.03), open, then re-align"
-                )
-            if float(z_path.min()) < HOVER_MIN_Z:
-                return (
-                    f"yaw may only change at hover height (z >= {HOVER_MIN_Z}) with the jaws "
-                    f"open; this path rotates down at z={float(z_path.min()):.3f}, where the "
-                    "open pads shove the cube. Align yaw first, then descend with yaw frozen"
-                )
-            if float(grip_path.min()) <= GRIP_OPEN_FRACTION:
-                return "yaw may only change with the jaws open along the whole path"
+                turn = abs(yaw_end - yaw_start)
+                if turn > HELD_YAW_STEP:
+                    return (
+                        f"this move turns the jaws {turn:.2f} rad in mid-grip: take at "
+                        f"most {HELD_YAW_STEP:.2f} rad per move, with a settle between. A "
+                        "bounded turn is how the pads are kept on the axis - the wrist "
+                        "rolls under the load on its own - but one long twist levers the "
+                        "object out"
+                    )
+            else:
+                rotation_z = _rotation_min_z(yaw_path, z_path)
+                if rotation_z < self._floor_z + HOVER_MIN_Z:
+                    return (
+                        f"yaw may only change at hover height "
+                        f"(z >= {self._floor_z + HOVER_MIN_Z:g}) with the "
+                        f"jaws open; this path rotates down at z={rotation_z:.3f}, where "
+                        "the open pads shove the cube. Align yaw first, then descend with "
+                        "yaw frozen"
+                    )
+                if float(grip_path.min()) <= GRIP_OPEN_FRACTION:
+                    return "yaw may only change with the jaws open along the whole path"
         if abs(pitch_end - pitch_start) > TILT_MOVE_TOLERANCE:
-            if float(z_path.min()) < TILT_MIN_Z:
+            if state.holding and abs(pitch_end - pitch_start) > HELD_TILT_STEP:
+                return (
+                    f"this move tilts a held object by {abs(pitch_end - pitch_start):.2f} rad: "
+                    f"take at most {HELD_TILT_STEP} rad per move, with a settle between. One "
+                    "long sweep outruns the loaded wrist - the 2026-11-26 pour swept 2.85 rad "
+                    "in a single move and sagged z 0.21 -> 0.06 into the bowl, losing the cup"
+                )
+            rotation_z = _rotation_min_z(pitch_path, z_path)
+            if rotation_z < self._floor_z + TILT_MIN_Z:
                 if state.holding:
                     return (
                         f"tilting a held object needs clearance: a tilt of "
                         f"{abs(pitch_end):.2f} rad sweeps its rim down by roughly its "
-                        f"height, and this path dips to z={float(z_path.min()):.3f} < "
-                        f"{TILT_MIN_Z}. Lift higher first, then tilt"
+                        f"height, and this path rotates at z={rotation_z:.3f} < "
+                        f"{self._floor_z + TILT_MIN_Z:g}. Lift higher first, then tilt"
                     )
                 return (
-                    f"pitch may only change above z={TILT_MIN_Z} when the jaws are empty: this "
-                    f"path dips to z={float(z_path.min()):.3f}, where tilted fingers sweep "
+                    f"pitch may only change above z={self._floor_z + TILT_MIN_Z:g} when "
+                    f"the jaws are empty: this "
+                    f"path rotates at z={rotation_z:.3f}, where tilted fingers sweep "
                     "through the table (and whatever sits on it). Lift first, or keep pitch "
                     "fixed"
                 )
@@ -430,16 +580,97 @@ class GraspGovernor:
                 # over by a dropped object. Banning it outright stranded a run with
                 # the wrist pinned at 1.55 rad and nothing but refusals to try.
                 pass
-            elif float(state.z) < TILT_MIN_Z:
+            elif float(state.z) < self._floor_z + TILT_MIN_Z:
                 # The commanded path is honest; the arm is not. A loaded tilt stage
                 # sags the READBACK by up to 15 cm (the live run went z 0.228 ->
                 # 0.138 while taking pitch 1.91 -> 1.59), and the next stage from
                 # there drove the held cup through the table and out of the jaws.
                 # So the gate uses the measured height, not the requested one.
                 return (
-                    f"pitch may only change from z >= {TILT_MIN_Z}, and the wrist is actually "
-                    f"at z={float(state.z):.3f} - a previous tilt stage sagged it there. Lift "
-                    "back to ~0.25, let the readback settle, then take the next stage"
+                    f"pitch may only change from z >= "
+                    f"{self._floor_z + TILT_MIN_Z:g}, and the wrist is actually "
+                    f"at z={float(state.z):.3f} - a previous tilt stage sagged it there. "
+                    f"Lift back to z={self._floor_z + TILT_MIN_Z + 0.05:.3f} (the cell's "
+                    "own clearance, not a fixed height), let the readback settle, then "
+                    "take the next stage"
+                )
+        if (
+            not state.holding
+            and self._cube is not None
+            and abs(state.pitch) > HORIZONTAL_PITCH
+            and abs(pitch_end) > HORIZONTAL_PITCH
+            and float(grip_path.min()) > GRIP_OPEN_FRACTION
+        ):
+            # Open horizontal pads lowered onto an upright vessel strike its rim
+            # and lever it over: the 2026-11-25 pour lost its cup at step 654 to
+            # exactly that hand-piloted vertical descent. A sideways wrist grips
+            # by travelling in HORIZONTALLY at grip height, so only the descending
+            # segments INSIDE the perceived footprint are the offence - dropping
+            # beside the vessel and moving in level stays legal. The servo skill's
+            # staged approach is legal by the same rule and not merely exempt from
+            # it: since the 2026-11-26 run it too lowers beside the body and slides
+            # in level (pre_check never vets a contributed chunk, so the skill has
+            # to keep itself inside the rule this gate enforces).
+            radius = (self._cube_width_mm or 0.0) / 2000.0 + FOOTPRINT_PAD_MARGIN
+            cx, cy = float(self._cube[0]), float(self._cube[1])
+            over = [
+                i
+                for i in np.flatnonzero(np.diff(z_path) < -DESCEND_DZ)
+                if math.hypot(float(path[i, _X]) - cx, float(path[i, _Y]) - cy) < radius
+            ]
+            if over:
+                i = int(over[0])
+                dx = float(path[i, _X]) - cx
+                dy = float(path[i, _Y]) - cy
+                return (
+                    f"the jaws are open and the wrist is horizontal (pitch {state.pitch:.2f}), "
+                    f"and this path lowers them at x={float(path[i, _X]):.3f}, "
+                    f"y={float(path[i, _Y]):.3f}, {math.hypot(dx, dy):.3f} m from the vessel at "
+                    f"x={cx:.3f}, y={cy:.3f} - inside its footprint. Open horizontal pads "
+                    "descending onto an upright vessel strike its rim and lever it over. Grip it "
+                    "by moving in HORIZONTALLY at grip height: call servo_grasp, or drop beside "
+                    "the vessel first and travel in at constant z"
+                )
+            # The mirror image of that offence, and the one that actually ended the
+            # 2026-11-26 run: pads that are already INSIDE the footprint at grip
+            # height, open, are straddling the vessel's body. Raising them from
+            # there drags the inner faces up the wall and tips it over (video
+            # t=34 s, step ~1020: a plain z raise from z=0.081 to 0.25 with yaw
+            # 0.73 left the cup on its side, mouth along +y). Leaving the
+            # footprint is a horizontal move; only then may the hand rise.
+            rise = [
+                i
+                for i in np.flatnonzero(np.diff(z_path) > DESCEND_DZ)
+                if math.hypot(float(path[i, _X]) - cx, float(path[i, _Y]) - cy) < radius
+            ]
+            if rise:
+                i = int(rise[0])
+                dx = float(path[i, _X]) - cx
+                dy = float(path[i, _Y]) - cy
+                return (
+                    f"the jaws are open and the wrist is horizontal (pitch {state.pitch:.2f}), "
+                    f"and this path RAISES them at x={float(path[i, _X]):.3f}, "
+                    f"y={float(path[i, _Y]):.3f}, {math.hypot(dx, dy):.3f} m from the vessel at "
+                    f"x={cx:.3f}, y={cy:.3f} - inside its footprint. Open pads standing beside "
+                    "its body scrape the rim on the way up and tip it over. Travel out "
+                    "HORIZONTALLY at constant z until the pads are clear, then raise - or close "
+                    "on the body at grip height and lift once it is held"
+                )
+        for cx, cy, radius in self._protected:
+            low = [
+                i
+                for i in np.flatnonzero(path[:, _Z] < self._floor_z + PROTECTED_MIN_Z)
+                if math.hypot(float(path[i, _X]) - cx, float(path[i, _Y]) - cy) < radius
+            ]
+            if low:
+                i = int(low[0])
+                return (
+                    f"waypoint {i} sits at z={float(path[i, _Z]):.3f} inside the protected bowl "
+                    f"footprint (x={cx:.3f}, y={cy:.3f}, r={radius:.3f} m): the wrist, and the "
+                    f"object it holds, belongs above "
+                    f"z={self._floor_z + PROTECTED_MIN_Z:g} there or beside it. "
+                    "Pour from above the bowl and set down next to it - dragging anything "
+                    "through its rim shoves it across the table"
                 )
         if closing and not state.holding:
             # Path-based, not just the endpoint: a move that shuts the jaws on
@@ -475,8 +706,10 @@ class GraspGovernor:
             )
         if state.slipping and z_end > state.z + 0.005:
             return (
-                "the grasp sensor reports SLIPPING: raising now finishes the drop. Lower "
-                "straight to z ~0.02 so the cube re-seats in the jaws, then re-check"
+                "the grasp sensor reports the object MOVING in the grip: raising now "
+                "finishes the drop. Hold still (sleep ~1 s) - the flag clears by itself "
+                "once it settles - then raise in the usual staged steps. If it keeps "
+                "sliding, set it back on the table and re-grasp"
             )
         if state.holding and z_end - state.z > MAX_RAISE_PER_MOVE:
             return (
@@ -484,6 +717,29 @@ class GraspGovernor:
                 f"{MAX_RAISE_PER_MOVE * 100:.1f} cm, and z {state.z:.3f} -> {z_end:.3f} is "
                 f"{(z_end - state.z) * 100:.1f} cm. Raise to z <= "
                 f"{state.z + MAX_RAISE_PER_MOVE:.3f}, read the grasp sensor, then continue"
+            )
+        # The one dead end that ate a whole pour window: a pitch the arm cannot give.
+        # ``pitch_start`` is the endpoint of the LAST command (the tool interpolates
+        # from its remembered setpoint), so the gap to the readback is exactly how
+        # much of that command the wrist refused. As long as this path pushes the
+        # same way, no amount of re-commanding will move it - so say what will.
+        lag = float(state.pitch) - pitch_start  # how much of the last pitch never arrived
+        step = pitch_end - pitch_start
+        # ``lag < 0`` means the readback sits BELOW the pitch it was given, so the
+        # direction that came up short is the positive one; pushing the same way is
+        # therefore a step with the OPPOSITE sign to the lag.
+        pushing = abs(step) > TILT_MOVE_TOLERANCE and step * lag < 0.0
+        if state.holding and pushing and abs(lag) > PITCH_WALL_LAG:
+            return (
+                f"the wrist is {abs(lag):.2f} rad short of the pitch it was last given "
+                f"(asked {pitch_start:+.3f}, reads {float(state.pitch):+.3f}) and this move "
+                "pushes pitch further the same way. In a loaded side grasp this arm's pitch "
+                "axis runs out of joint travel here - j5 sits on its limit - so pressing it "
+                "again only burns steps (the 2026-12-01 run spent 600 of 1018 there and left "
+                "9 of 13 parcels in the cup). KEEP THIS PITCH and pour with the ROLL: sweep "
+                "yaw positively to 1.2-1.5 rad in <=0.25 rad steps, which lays the cup over "
+                "60-68 deg with the mouth toward +y. If it is only a sag rather than the "
+                "wall, raise ~4 cm first and re-read"
             )
         return None
 
@@ -548,8 +804,9 @@ class GraspGovernor:
                 contact = " - face-to-face contact"
         if state.slipping:
             return [
-                f"grasp sensor: SLIPPING (finger gap {gap:.1f} mm{contact}) - stop raising, "
-                "lower to z ~0.02 so the cube re-seats"
+                f"grasp sensor: SLIPPING (finger gap {gap:.1f} mm{contact}) - the object "
+                "is moving in the grip: stop raising and hold still, it clears when it "
+                "settles; if it keeps sliding, set it down and re-grasp"
             ]
         width = "" if self._cube_width_mm is None else f" for a {self._cube_width_mm:.1f} mm cube"
         return [
@@ -616,6 +873,7 @@ class GovernedEmbodiment(IsaacSimEmbodiment):
         close_max_z: float = CLOSE_MAX_Z,
         close_in_place_max_z: float = CLOSE_IN_PLACE_MAX_Z,
         release_max_z: float = RELEASE_MAX_Z,
+        floor_z: float | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -630,6 +888,11 @@ class GovernedEmbodiment(IsaacSimEmbodiment):
             close_max_z=close_max_z,
             close_in_place_max_z=close_in_place_max_z,
             release_max_z=release_max_z,
+            # The cell's table height is already a value the embodiment carries (it
+            # is what the foreground segmentation is cut against), so the gates read
+            # it instead of a constant. Sim's table is at 0 and the behaviour is
+            # bit-identical; a real cell only has to report where its bench is.
+            floor_z=self._servo_table_z if floor_z is None else floor_z,
         )
         self.governor.bind(self.read_target_cube)
         # The RGB-D readout follows the same target: segment and name the

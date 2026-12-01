@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import math
+import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -784,15 +785,218 @@ def test_governor_tilt_rules() -> None:
     assert msg is not None and "when the jaws are empty" in msg
 
     st.holding = True
-    msg = gov.pre_check(tilt_path(1.5, 0.10))
+    msg = gov.pre_check(tilt_path(0.4, 0.10))
     assert msg is not None and "clearance" in msg
 
-    assert gov.pre_check(tilt_path(1.5, 0.30)) is None
+    assert gov.pre_check(tilt_path(0.4, 0.30)) is None
+    # A held tilt bigger than one stage is capped, however high the wrist is.
+    msg = gov.pre_check(tilt_path(1.5, 0.30))
+    assert msg is not None and "per move" in msg
     # Sub-tolerance pitch jitter (readback lag) rides through like yaw's does.
     assert gov.pre_check(tilt_path(0.02, 0.30)) is None
     # A legacy 5-D chunk (no pitch column) still vets cleanly.
     legacy = np.tile([0.5, 0.0, 0.30, 0.0, 0.0], (3, 1))
     assert gov.pre_check(legacy) is None
+
+
+def test_governor_allows_side_grasp_descent_after_high_rotation() -> None:
+    """侧抓路径在高处旋转。旋转结束后才降到杯身高度。"""
+    grasp_fsm = _load_grasp_fsm()
+    gov = grasp_fsm.GraspGovernor(echo=False)
+    gov._state.z = 0.25
+
+    hover = np.tile([0.36, 0.0, 0.25, 0.0, 0.0, 1.0], (4, 1))
+    rotate = np.tile([0.36, 0.0, 0.25, 0.0, 0.0, 1.0], (5, 1))
+    rotate[:, 4] = np.linspace(0.0, math.pi / 2, len(rotate))
+    descend = np.tile([0.36, 0.0, 0.25, 0.0, math.pi / 2, 1.0], (6, 1))
+    descend[:, 2] = np.linspace(0.25, 0.077, len(descend))
+
+    assert gov.pre_check(np.vstack([hover, rotate, descend])) is None
+
+    # 同样低位旋转仍危险。不能借“分阶段路径”绕过净空检查。
+    unsafe = np.linspace(
+        [0.36, 0.0, 0.25, 0.0, 0.0, 1.0],
+        [0.36, 0.0, 0.077, 0.0, math.pi / 2, 1.0],
+        12,
+    )
+    msg = gov.pre_check(unsafe)
+    assert msg is not None and "when the jaws are empty" in msg
+
+
+def test_governor_refuses_an_open_descent_onto_the_vessel_footprint() -> None:
+    """A horizontal wrist must never be lowered onto the vessel it means to grip.
+
+    The 2026-11-25 pour run ended exactly this way (video t=21.8 s, step 654):
+    ``servo_grasp`` had aimed 9 cm short (the set_roi ordering bug), and the model
+    then hand-piloted a VERTICAL descent with the jaws open and the wrist at
+    pitch -1.54, straight down onto the upright cup's centroid - the open pads
+    struck the rim and levered the cup over, spilling the water. A horizontal
+    wrist grips by travelling HORIZONTALLY into the body at grip height;
+    descending onto it can only push it. The rule reads the perceived target's
+    footprint, so dropping BESIDE the vessel and moving in at constant z (and the
+    servo skill's own staged approach, which ``pre_check`` never vets) rides.
+    """
+    import numpy as np
+
+    grasp_fsm = _load_grasp_fsm()
+    gov = grasp_fsm.GraspGovernor(echo=False)
+    gov.bind(lambda: (0.654, -0.001, 0.062, 0.035))
+    gov.sync(
+        Observation(
+            state={"eef": [0.649, -0.009, 0.206, 0.284, -1.544, 1.0], "gripper": [0.04, -0.04]}
+        )
+    )
+    gov.set_cube_width_mm(50.0)
+    row = [0.284, -1.544, 1.0]
+
+    # The run's killing move: straight down onto the cup's centroid, jaws open.
+    descent = np.linspace([0.649, -0.009, 0.206, *row], [0.649, -0.009, 0.077, *row], 10)
+    msg = gov.pre_check(descent)
+    assert msg is not None and "lever" in msg
+
+    # The correct shape: step aside at height, drop beside it, move in level.
+    aside = np.linspace([0.649, -0.009, 0.206, *row], [0.500, -0.009, 0.206, *row], 5)
+    drop = np.linspace([0.500, -0.009, 0.206, *row], [0.500, -0.009, 0.077, *row], 5)
+    move_in = np.linspace([0.500, -0.009, 0.077, *row], [0.644, -0.009, 0.077, *row], 5)
+    assert gov.pre_check(np.vstack([aside, drop, move_in])) is None
+
+    # A top-down wrist over the same spot is an ordinary grasp, not a lever.
+    gov.sync(
+        Observation(state={"eef": [0.649, -0.009, 0.206, 0.0, 0.0, 1.0], "gripper": [0.04, -0.04]})
+    )
+    top = np.linspace(
+        [0.649, -0.009, 0.206, 0.0, 0.0, 1.0], [0.649, -0.009, 0.077, 0.0, 0.0, 1.0], 10
+    )
+    assert gov.pre_check(top) is None
+
+
+def test_governor_refuses_an_open_lift_out_of_the_vessel_footprint() -> None:
+    """Open horizontal pads standing beside the body scrape the rim on the way up.
+
+    Descending onto the vessel was already refused; this is the same offence
+    upwards, and it is the one that actually ended the 2026-11-26 run
+    (logs/pour_yaw_pitch_run3.mp4, t=34 s, step ~1020). The side-grasp servo had
+    stalled 3.8 cm high and 0.53 rad of roll short, so the pads were still open
+    and straddling the cup's body when a plain z raise to 0.25 pulled them out.
+    The cup went over, its mouth ended up along +y, and from there no pitch
+    sweep can pour into the +x bowl. Leaving the footprint is a horizontal move;
+    the raise has to wait until the pads are clear.
+    """
+    import numpy as np
+
+    grasp_fsm = _load_grasp_fsm()
+    gov = grasp_fsm.GraspGovernor(echo=False)
+    gov.bind(lambda: (0.440, 0.000, 0.050, 0.035))
+    gov.sync(
+        Observation(
+            state={"eef": [0.435, 0.029, 0.081, 0.735, -1.297, 1.0], "gripper": [0.04, -0.04]}
+        )
+    )
+    gov.set_cube_width_mm(48.0)
+    row = [0.735, -1.297, 1.0]
+
+    # The run's killing move: raise out of the cup's footprint, jaws still open.
+    lift = np.linspace([0.435, 0.029, 0.081, *row], [0.400, 0.000, 0.250, *row], 8)
+    msg = gov.pre_check(lift)
+    assert msg is not None and "RAISES" in msg
+
+    # The correct shape: travel out at constant z, then raise in clear air.
+    out = np.linspace([0.435, 0.029, 0.081, *row], [0.330, 0.029, 0.081, *row], 5)
+    rise = np.linspace([0.330, 0.029, 0.081, *row], [0.330, 0.029, 0.250, *row], 6)
+    assert gov.pre_check(np.vstack([out, rise])) is None
+
+
+def test_a_held_tilt_is_capped_per_move() -> None:
+    """One long loaded sweep sags the wrist into whatever sits below.
+
+    The 2026-11-26 pour took pitch -1.0 -> +1.85 in a single 57-step move: the
+    readback sagged z 0.21 -> 0.056, the held cup snagged the bowl rim and the
+    grasp was lost. Small stages (0.2-0.3 rad) tracked fine in the same run, so
+    the cap is per move, not on the total tilt.
+    """
+    import numpy as np
+
+    grasp_fsm = _load_grasp_fsm()
+    gov = grasp_fsm.GraspGovernor(echo=False)
+    st = gov._state
+    st.holding, st.z, st.pitch = True, 0.21, -1.0
+
+    sweep = np.linspace([0.44, 0.0, 0.213, 0.0, -1.0, 0.0], [0.44, 0.0, 0.213, 0.0, 1.85, 0.0], 57)
+    msg = gov.pre_check(sweep)
+    assert msg is not None and "0.5" in msg
+
+    stage = np.linspace([0.44, 0.0, 0.213, 0.0, -1.0, 0.0], [0.44, 0.0, 0.213, 0.0, -0.6, 0.0], 12)
+    assert gov.pre_check(stage) is None
+
+
+def test_a_sagging_held_wrist_must_lift_before_travelling() -> None:
+    """A wrist reading far below its setpoint may only raise, in stages.
+
+    After any sag the readback, not the setpoint, is where the cup actually is;
+    a lateral or tilt move from there drags it through whatever is underneath.
+    A staged z move (the raise cap still applies, measured from the readback)
+    and a gripper-only hold stay legal so the run can recover.
+    """
+    import numpy as np
+
+    grasp_fsm = _load_grasp_fsm()
+    gov = grasp_fsm.GraspGovernor(echo=False)
+    st = gov._state
+    st.holding, st.z, st.pitch = True, 0.072, 0.0
+
+    travel = np.linspace([0.44, 0.0, 0.213, 0.0, 0.0, 0.0], [0.50, 0.0, 0.213, 0.0, 0.0, 0.0], 23)
+    msg = gov.pre_check(travel)
+    assert msg is not None and "setpoint" in msg
+
+    # Commanding readback + one raise stage: a descent on paper, a rise in physics.
+    raise_up = np.linspace([0.44, 0.0, 0.213, 0.0, 0.0, 0.0], [0.44, 0.0, 0.115, 0.0, 0.0, 0.0], 20)
+    assert gov.pre_check(raise_up) is None
+
+    # A wrist that IS where it says it is travels freely, and may hold in place.
+    st.z = 0.20
+    assert gov.pre_check(travel) is None
+    hold = np.linspace([0.44, 0.0, 0.213, 0.0, 0.0, 0.0], [0.44, 0.0, 0.213, 0.0, 0.0, 0.0], 24)
+    assert gov.pre_check(hold) is None
+
+
+def test_the_bowl_footprint_stays_clear_of_the_wrist() -> None:
+    """The receiving bowl is a fixed obstacle: no low waypoints inside it.
+
+    The 2026-11-26 pour ended with the cup dragged through the rim and the empty
+    hand parking inside the bowl at z 0.026-0.030; the census shows the bowl
+    shoved from x=0.460 to x=0.531. Pouring hovers above the footprint and sets
+    down beside it, so everything below the gate inside the circle is a strike.
+    """
+    import numpy as np
+
+    grasp_fsm = _load_grasp_fsm()
+    gov = grasp_fsm.GraspGovernor(echo=False)
+    gov.protect_footprint(0.46, 0.0, 0.095)
+    st = gov._state
+    st.holding, st.z, st.pitch = True, 0.20, 1.9
+
+    dip = np.linspace([0.50, 0.0, 0.20, 0.0, 1.9, 0.0], [0.50, 0.0, 0.10, 0.0, 1.9, 0.0], 10)
+    msg = gov.pre_check(dip)
+    assert msg is not None and "bowl" in msg
+
+    # Over it at pour height, and beside it at table height, both stay legal.
+    over = np.linspace([0.40, 0.0, 0.21, 0.0, 1.9, 0.0], [0.60, 0.0, 0.21, 0.0, 1.9, 0.0], 10)
+    assert gov.pre_check(over) is None
+    beside = np.linspace([0.62, 0.0, 0.20, 0.0, -1.57, 0.0], [0.62, 0.0, 0.08, 0.0, -1.57, 0.0], 10)
+    assert gov.pre_check(beside) is None
+
+    # An empty hand is refused too: that is how the bowl got shoved.
+    st.holding = False
+    msg = gov.pre_check(dip)
+    assert msg is not None and "bowl" in msg
+
+    gov.reset()
+    # A reset clears the latch, NOT the scene: the runner registers the bowl once,
+    # before the episode, and ``eval`` resets before the first step - so clearing
+    # the list here is how run11's wrist reached z=0.115 inside the bowl's column
+    # while the task notes promised a refusal below 0.15 there.
+    msg = gov.pre_check(dip)
+    assert msg is not None and "bowl" in msg
 
 
 def test_governor_tilt_gate_uses_the_measured_height() -> None:
@@ -824,6 +1028,97 @@ def test_governor_tilt_gate_uses_the_measured_height() -> None:
     assert gov.pre_check(stage(1.75, 0.25)) is None
 
 
+def test_every_height_gate_moves_with_the_cell_floor() -> None:
+    """一样的高度规则, 桌面换到 0.70 m 时仍然成立。
+
+    The gates are clearances above the table, not world z. On this rig the table is
+    at z=0, so ``floor_z=0`` reproduces the old absolute behaviour to the bit - that
+    is what the rest of this file (and the 27 grasping tests) passes unchanged. A
+    real cell's table is wherever it was bolted, and nothing inside a simulation can
+    notice: the same z that is a valid pour height over a 0 m table is UNDER a 0.70 m
+    one. So the floor is a parameter and every gate is ``floor + clearance``.
+    """
+    import numpy as np
+
+    grasp_fsm = _load_grasp_fsm()
+    floor = 0.70
+    gov = grasp_fsm.GraspGovernor(echo=False, floor_z=floor)
+
+    def stage(pitch_end: float, z: float, steps: int = 4) -> Any:
+        p = np.tile([0.5, 0.0, z, 0.0, 0.0, 0.0], (steps, 1))
+        p[:, 4] = np.linspace(1.91, pitch_end, steps)
+        return p
+
+    st = gov._state
+    st.holding, st.pitch, st.z = True, 1.91, floor + 0.25
+    # 0.25 m above THIS table is the same clearance the simulated pour uses.
+    assert gov.pre_check(stage(1.75, floor + 0.25)) is None
+    # 0.15 m above it is not enough, and the refusal quotes a world z that belongs
+    # to this cell (0.90), not to the one the rule was written on.
+    msg = gov.pre_check(stage(1.75, floor + 0.15))
+    assert msg is not None and "clearance" in msg
+    assert f"{floor + grasp_fsm.TILT_MIN_Z:g}" in msg
+
+    # The decisive comparison: one world z, two tables. 0.25 is a legal tilt height
+    # over the simulated table and a hole in the floor over a 0.70 m one.
+    grounded = grasp_fsm.GraspGovernor(echo=False)
+    grounded._state.holding, grounded._state.pitch, grounded._state.z = True, 1.91, 0.25
+    assert grounded.pre_check(stage(1.75, 0.25)) is None
+    st.z = 0.25
+    assert gov.pre_check(stage(1.75, 0.25)) is not None
+
+    # Close and release follow the same offset, so a gate never lands underground.
+    for name in ("_close_max_z", "_close_in_place_max_z", "_release_max_z"):
+        clearance = getattr(grasp_fsm, name.upper().lstrip("_"))
+        assert abs(getattr(gov, name) - (clearance + floor)) < 1e-12
+
+
+def test_a_z_carrying_tilt_sweep_passes_every_stage() -> None:
+    """倒水的四段倾斜, 每段自己带 z, 四道门全程放行。
+
+    run8 never reached this: it died on the lift, so the pour has no transcript. But
+    the gate that would have stopped it is arithmetic, and it is testable without a
+    GPU. ``TILT_MIN_Z`` is a MEASURED-height gate, and a stage that only names pitch
+    sags the readback ~11 mm; two of those and the third is refused. A stage that
+    names z as well restores the height it started from, so nothing accumulates -
+    which is what the prompt now tells the model to do (and what the refusal text,
+    which quotes a computed ``floor + TILT_MIN_Z + 0.05``, spells out when it does
+    not).
+
+    These four steps are the real sweep: grip tilt -1.25 to a +0.35 pour, 0.5 rad
+    cap per move, wrist parked at the pour stand-off.
+    """
+    import numpy as np
+
+    grasp_fsm = _load_grasp_fsm()
+    gov = grasp_fsm.GraspGovernor(echo=False)
+    st = gov._state
+    st.holding, st.pitch, st.z = True, -1.25, 0.250
+
+    def tilt_stage(pitch_from: float, pitch_to: float, z: float, steps: int = 6) -> Any:
+        p = np.tile([0.690, 0.0, z, 0.0, 0.0, 0.0], (steps, 1))
+        p[:, 4] = np.linspace(pitch_from, pitch_to, steps)
+        return p
+
+    pitch = -1.25
+    for target in (-0.85, -0.45, -0.05, 0.35):
+        assert abs(target - pitch) <= grasp_fsm.HELD_TILT_STEP + 1e-9
+        assert gov.pre_check(tilt_stage(pitch, target, 0.250)) is None, target
+        st.pitch, st.z = target, 0.250
+        pitch = target
+    assert st.pitch == 0.35, "the sweep reached the pour tilt without one refusal"
+
+    # The contrast that makes the rule: the same stage after a sag, with no z named,
+    # is refused on the MEASURED height even though its commanded path is level.
+    # The setpoint sits at 0.21 (above the path gate) while the wrist reads 0.19, so
+    # the refusal is the tilt gate's own and not the earlier "readback below
+    # setpoint" one - that one fires at a 4 cm gap and would mask this.
+    st.pitch, st.z = -0.45, 0.190
+    msg = gov.pre_check(tilt_stage(-0.45, -0.05, 0.210))
+    assert msg is not None and "sagged" in msg
+    assert "Lift back to z=" in msg
+
+
 def test_governor_rotation_rules_ignore_tracking_drift() -> None:
     """A plain translation must pass even when the measured angle lags the path.
 
@@ -848,15 +1143,25 @@ def test_governor_rotation_rules_ignore_tracking_drift() -> None:
     st.yaw, st.pitch = -0.19, 1.60
     assert gov.pre_check(path(0.22, 0.06)) is None
 
-    # A path that DOES intend a mid-grip yaw change is still refused.
-    rotated = path(0.22, 0.22)
-    rotated[:, 3] = np.linspace(0.0, 0.6, len(rotated))
-    msg = gov.pre_check(rotated)
-    assert msg is not None and "yaw is frozen" in msg
+    # A path that DOES intend a mid-grip yaw change is refused when it is a twist;
+    # a bounded correction is not. The wrist rolls under the cup's weight on its own
+    # (run8: pads drifted 0.42 rad of jaw yaw while the arm held a FIXED setpoint for
+    # three seconds), so a rule that froze yaw outright forbade correcting the one
+    # error that grows by itself - run8's first lift was refused for asking to undo
+    # 0.096 rad and the trial ended with the cup set down and toppled.
+    correction = path(0.22, 0.22)
+    correction[:, 3] = np.linspace(0.0, -0.19, len(correction))
+    assert gov.pre_check(correction) is None
+
+    twist = path(0.22, 0.22)
+    twist[:, 3] = np.linspace(0.0, 0.6, len(twist))
+    msg = gov.pre_check(twist)
+    assert msg is not None and "turns the jaws" in msg
+    assert f"{grasp_fsm.HELD_YAW_STEP:.2f}" in msg
 
     # ...and so is an intended tilt that would sweep the held cup through the table.
     dipped = path(0.10, 0.10)
-    dipped[:, 4] = np.linspace(0.0, 1.2, len(dipped))
+    dipped[:, 4] = np.linspace(0.0, 0.4, len(dipped))
     msg = gov.pre_check(dipped)
     assert msg is not None and "clearance" in msg
 
@@ -1016,7 +1321,7 @@ def test_runner_asset_table_matches_the_generator() -> None:
 
     expected = {"cup_small.usd", "bowl.usd", "water_ball.usd"}
     assert usd_literals(_SCRIPTS / "general_assets.py") == expected
-    assert usd_literals(_SCRIPTS / "run_general_task.py") == expected
+    assert usd_literals(_SCRIPTS / "pour_scene.py") == expected
 
 
 def test_water_spec_radius_matches_the_authored_ball() -> None:
@@ -1162,7 +1467,7 @@ def test_water_parcels_are_lubricated_against_the_cup() -> None:
         n
         for n in ast.walk(cup)
         if isinstance(n, ast.Call)
-        and ast.unparse(n.func) == "_collider_ring"
+        and ast.unparse(n.func) in ("_collider_ring", "_collider_cone")
         and keyword(n, "material") is not None
     ]
     # Which rings are built ALWAYS, as opposed to the ones parked behind a guard:
@@ -1181,12 +1486,19 @@ def test_water_parcels_are_lubricated_against_the_cup() -> None:
         return False
 
     unconditional = [r for r in rings if not flare_guarded(r)]
-    assert len(unconditional) == 2, "make_cup must build a wall ring and a liner ring"
+    assert len(unconditional) == 2, "make_cup must build a wall shell and a liner shell"
     # Anything else must be the opt-in collar, and ONLY reachable through the guard.
     guarded = [r for r in rings if flare_guarded(r)]
     assert all(r.args[7].value == "lip" for r in guarded), [r.args[7].value for r in guarded]
     by_prefix = {r.args[7].value: r for r in unconditional}
     assert set(by_prefix) == {"hit", "lin"}, by_prefix
+    # The grip side is a straight barrel the pads can slide down; the water side is a
+    # CONE. Folding the liner back into a ring re-creates the run-10 zero: a parcel
+    # in a straight bore can only leave once the mouth is turned past horizontal.
+    assert ast.unparse(by_prefix["hit"].func) == "_collider_ring"
+    assert ast.unparse(by_prefix["lin"].func) == "_collider_cone", (
+        "the water side must be a cone - a straight bore needs a ~90 deg tilt"
+    )
     assert ast.unparse(keyword(by_prefix["hit"], "material")).startswith("grip")
     assert ast.unparse(keyword(by_prefix["lin"], "material")).startswith("liner")
     # The water must never have to cross the grippy surface: the liner brings its
@@ -1246,108 +1558,289 @@ def test_water_parcels_are_lubricated_against_the_cup() -> None:
     )
     assert ast.unparse(flare_default) == "None", ast.unparse(flare_default)
 
-    liner_r_mid = cup_d["liner_r"]
-    liner_face = liner_r_mid - (0.003 + 0.002) / 2.0
-    assert abs(liner_face - 0.019) < 1e-9, liner_face
-    # The liner keeps its own radius so shrinking the barrel cannot shrink the bore
-    # the water is stacked in (that is how the parcel grid survives a slimmer cup).
-    assert liner_r_mid < cup_d["r_out"], "the liner would poke out of the wall"
+    # THE BORE IS THE POUR, and it is one shape property: a parcel leaves when the
+    # rim's lowest point drops below the floor it rests on, which for a wall leaning
+    # away from the axis by ``alpha`` happens at ``90 deg - alpha`` with
+    # ``tan(alpha) = (r_rim - r_floor) / depth``. Computed here from the authored
+    # defaults rather than quoted, because this number is the whole point of the asset.
+    bore_floor_z = cup_d["bore_floor_z"]
+    bore_r_floor = cup_d["bore_r_floor"]
+    bore_r_rim = cup_d["r_out"] - cup_d["wall"] - cup_d["liner_gap"]
+    depth = cup_d["h"] - bore_floor_z
+    alpha = math.degrees(math.atan((bore_r_rim - bore_r_floor) / depth))
+    tilt_needed = 90.0 - alpha
+    # Run 10 measured the most this wrist gives under a 95 g cup: pitch readback
+    # saturated at -0.46 rad from a dozen postures and heights, i.e. a 64.5 deg cup
+    # tilt. A threshold above that is a zero on the score board however good the
+    # grasp is - which is exactly what the 23 deg bore (67 deg) produced.
+    measured_cap = 64.5
+    assert tilt_needed <= 57.0, f"a {tilt_needed:.1f} deg pour is outside the measured reach"
+    assert measured_cap - tilt_needed >= 6.0, (
+        f"only {measured_cap - tilt_needed:.1f} deg of margin under the {measured_cap} deg cap"
+    )
+    # ...and the bore still has to be an opening, not a pinhole.
+    assert bore_r_rim >= 0.017 and depth >= 0.016, (bore_r_rim, depth)
 
     water = geo.WaterSpec()
-    assert water.fill_radius + water.radius <= liner_face, (
-        f"parcels spawn inside the liner: {water.fill_radius + water.radius} > {liner_face}"
-    )
+    # The cup and the water are one fact in two files: the parcels are stacked inside
+    # the bore the cup was built with, in WORLD z (the cup stands on its 2 mm foot).
+    assert abs(water.bore_floor_z - (bore_floor_z + geo.CUP_FOOT_Z)) < 1e-9, "mirror drifted"
+    assert abs(water.bore_r_floor - bore_r_floor) < 1e-9, "mirror drifted"
+    assert abs(water.bore_r_rim - bore_r_rim) < 1e-9, "mirror drifted"
+    # Every parcel must spawn inside the cone AT ITS OWN HEIGHT - the bore narrows
+    # going down, so one nominal radius either buries the bottom parcels in the wall
+    # or crowds them out of the top.
+    parcels = geo._water_positions((0.0, 0.0, geo.CUP_FOOT_Z), water)
+    for x, y, z in parcels:
+        radius_here = math.hypot(x, y) + water.radius
+        assert radius_here <= geo._bore_radius(water, z) + 1e-9, (radius_here, z)
     # And never inside each other.
     assert water.spacing > 2.0 * water.radius
-    # ...and stacked near the RIM, not on the floor: the pour threshold is the
-    # climb to the lip, and in a 95 mm beaker the floor stack would need a tilt no
-    # pinch survives.
-    top_layer = water.z0 + (water.layers - 1) * water.spacing
-    assert top_layer < cup_d["h"] - water.radius
-    assert water.z0 >= cup_d["h"] / 2.0, f"parcels start at {water.z0} of a {cup_d['h']} m cup"
+    # A stack that reaches the lip bounces parcels out during the staged lift, long
+    # before the pour starts; one that reaches the floor has nothing left to pour.
+    top = max(z for _x, _y, z in parcels) + water.radius
+    assert geo.CUP_RIM_Z - top >= 0.005, "the stack sits at the lip"
+    bottom = min(z for _x, _y, z in parcels) - water.radius
+    assert bottom >= water.bore_floor_z - 1e-9, "parcels spawn inside the bore floor"
 
 
-def test_pour_gates_are_reachable_at_the_palm_seat() -> None:
-    """Run 17 held the cup and still lost the run, because the gates were stale.
-
-    Fix Q moved the grip onto a taller barrel; the height gates and the tactile
-    windows were written against the OLD 95 mm cup and were never moved with it.
-    Two independent dead ends followed, and neither shows up as a bad grasp:
-
-    (1) ``close_max_z = 0.07`` sat BELOW the ~0.10 the palm reaches on a 137 mm
-        rim, so the only way the agent could obey it was to keep driving down -
-        which is how a cup gets tipped over with y centred to 0.6 mm.
-    (2) The 135 mm cup's physics root hangs 98 mm under the reported z when it is
-        seated, more than the 80 mm ``grip_window`` allowed, so ``_cube_in_jaw``
-        said False, the latch never armed, and ``pre_check`` judged the raise from
-        a WORKING 47 mm grip a close on nothing: "the jaws are shut at z=0.100 "
-        "along this path, but a close is only allowed at z <= 0.07".
-
-    So every gate is derived from the measured geometry now, and this test is the
-    regression line: no gate above the seat may ever be set below it again, and no
-    tactile window may be set below the offset it has to cover.
-    """
+def test_pour_gates_are_reachable_at_the_side_grasp() -> None:
+    """The configured gates must bracket the measured horizontal grasp floor."""
     geo = _exec_runner_geometry()
     spec = geo.TASKS["pour"]
     gov = spec.governor
-    seat = geo.GRIP_SEAT_Z
+    grip_z = geo.SIDE_GRIP_Z
+    cup = next(e for e in spec.entities if e.kind == "cup")
+    bowl = next(e for e in spec.entities if e.kind == "bowl")
 
-    # The prompt's aim point IS the seat: telling the agent to aim lower is what
-    # buys the 1-3 cm of lateral drift that lands a pad on the wall.
-    assert abs(spec.grasp_height - seat) < 1e-4
+    # A side grasp, but deliberately NOT exactly -pi/2: the pinning angle sits on
+    # the Panda's joint-range boundary (j5 on its +2.897 stop), where the DLS IK
+    # has an unreachable twin branch that reads 0.3-0.5 rad of roll short -
+    # measured with scripts/probe_reach.py. At -1.40 j6 reads back ON its 3.753
+    # stop and the first burst lands in that branch (run4/run5 read back
+    # identically with the aside stage reversed in y), so the angle moved out to
+    # -1.25: a 2-pass sweep of -1.40/-1.35/-1.30/-1.25/-1.20 converges on every
+    # pitch except -1.40, whose first pass misses by 13 mm and 0.27 rad.
+    # 18 deg of slack keeps the pads on world y and the grip on the body.
+    assert abs(spec.grasp_pitch + 1.25) < 1e-9
+    assert abs(abs(spec.grasp_pitch) - math.pi / 2) <= 0.35, "no longer a side grasp"
+    # The commanded point is the pad-tip plane itself, so the aim is the cup
+    # centre; the small negative is the measured RGB-D centroid bias.
+    assert abs(geo.SIDE_GRIP_OFFSET_X + 0.010) < 1e-9
+    assert spec.grasp_offset == (geo.SIDE_GRIP_OFFSET_X, 0.0)
+    # Both props moved 100 mm farther from the base on 2026-11-27; the pair's
+    # separation is what the pour geometry is built on, so it must not drift.
+    assert abs(cup.pos[0] - 0.540) < 1e-9 and cup.pos[1:] == (0.0, geo.CUP_FOOT_Z)
+    assert abs(bowl.pos[0] - 0.720) < 1e-9 and bowl.pos[1:] == (0.0, 0.002)
+    assert abs((bowl.pos[0] - cup.pos[0]) - 0.180) < 1e-9
+    # The grip's approach direction is unchanged (from the arm side, along +x), so
+    # what the mirror buys is the POUR: between level and vertical the mouth points
+    # +x and down, which is where the receiver now sits. A literal 0.46/0.64 swap
+    # would push the derived window's far edge onto the workspace limit exactly.
+    assert cup.pos[0] < bowl.pos[0], "the mouth pours toward +x until it passes vertical"
+    assert abs(spec.grasp_height - grip_z) < 1e-4
     for key in ("close_max_z", "close_in_place_max_z", "release_max_z"):
-        assert gov[key] >= seat, f"{key}={gov[key]} is a gate nobody can reach"
-    # ...but each gate is the seat plus a DELIBERATE small margin, not a return to
-    # the numbers written for the 95 mm cup (which sat below the new seat).
-    assert gov["close_max_z"] <= seat + 0.03 and gov["close_in_place_max_z"] <= seat + 0.03
-    assert gov["release_max_z"] <= seat + 0.05
-
-    # Tactile: the windows must cover where the ROOT actually is, not where the
-    # blob the cameras report is.
-    assert gov["grip_window"] >= geo.HELD_ROOT_DROP, "a real grip never latches"
-    # A lying cup is the recovery grip: the root is the BASE, half a cup-length
-    # from the axis centre the servo aims at.
+        assert gov[key] >= grip_z, f"{key}={gov[key]} is a gate nobody can reach"
+    assert gov["close_max_z"] <= grip_z + 0.03
+    assert gov["close_in_place_max_z"] <= grip_z + 0.03
+    assert gov["release_max_z"] <= grip_z + 0.05
+    assert gov["grip_window"] >= geo.SIDE_HELD_ROOT_DROP, "a real grip never latches"
     assert gov["jaw_window"] >= geo.CUP_HEIGHT / 2.0
-    # And the seated cup still has to read as lifted, while a cup merely seated in
-    # the jaws on the table must not.
-    assert geo.GRIP_SEAT_Z - geo.HELD_ROOT_DROP < spec.lift_z < geo.POUR_Z - geo.HELD_ROOT_DROP
-    # The pour height must clear the tilt gate the notes quote, or the notes tell
-    # the agent to do something the governor will refuse.
+    assert grip_z - geo.SIDE_HELD_ROOT_DROP < spec.lift_z < geo.POUR_Z - geo.SIDE_HELD_ROOT_DROP
     assert geo.POUR_Z >= _load_grasp_fsm().TILT_MIN_Z
-    # The depth enumeration has to keep a 137 mm cup as a foreground object while
-    # still rejecting the wrist column (which starts around 370 mm up).
     assert spec.object_z_max is not None and geo.CUP_RIM_Z < spec.object_z_max < 0.3
 
 
+def test_the_pour_rolls_the_cup_over_the_rim_from_one_wrist_spot() -> None:
+    """The pour is a ROLL: pitch is walled, yaw is not, and the mouth barely moves.
+
+    run11 (2026-12-01) spent 600 of its 1018 steps sweeping pitch. The readback sat
+    at -0.51 rad through five commands asked for -0.20 / -0.15 / -0.45 / -0.04 /
+    -0.35 (j5 pinned on its +2.897 limit), so the cup never passed ~50 deg of tilt
+    and 9 of 13 parcels stayed inside - while the cone needs 60 deg to empty. With
+    the grasp pitch held, yaw lays the cup over one-for-one, so the notes send the
+    model to 1.2..1.5 rad, which is inside the governor's quarter turn. Over that
+    window the mouth moves only ``reach (sin 1.5 - sin 1.2)`` along +y, so one wrist
+    spot covers the whole pour and the wrist belongs that far -y of the bowl.
+    """
+    geo = _exec_runner_geometry()
+    fsm = _load_grasp_fsm()
+    reach = geo.MOUTH_REACH
+    assert abs(reach - (geo.CUP_RIM_Z - geo.SIDE_GRIP_Z)) < 1e-6
+    span = reach * (math.sin(geo.POUR_YAW_END) - math.sin(geo.POUR_YAW_START))
+    band = 2 * geo.CENSUS_BOWL_R - span
+    assert band >= 0.05, f"only {band * 1e3:.0f} mm of wrist placement covers the band"
+    # The window has to sit inside the governor's own yaw bound, in steps it allows,
+    # or the prompt would ask for a move its own pre-check refuses.
+    assert geo.POUR_YAW_END <= fsm.YAW_LIMIT - 0.05
+    assert abs(geo.POUR_ROLL_STEP - fsm.HELD_YAW_STEP) < 1e-9
+    assert geo.POUR_PITCH_MAX_TILT < geo.POUR_MIN_TILT, (
+        "the prompt says pitch cannot reach the pour angle, so it must stay under it"
+    )
+    # The pour height the notes quote is the governor's own footprint floor: a
+    # number that drifted above it would be a refusal, one below it a bowl strike.
+    assert f"z {fsm.PROTECTED_MIN_Z:.2f} is the footprint floor" in geo.POUR_NOTES
+    # Shortening the cup must not put the lip inside the jaws: the pads reach
+    # 44.9 mm above the reported z and the palm's underside 37.4 mm, so the rim
+    # has to clear both, or a tilt levers on the lip and pushes the cup out.
+    pad_clear = geo.CUP_RIM_Z - (geo.SIDE_GRIP_Z + geo.PAD_ABOVE_TIP)
+    palm_clear = geo.CUP_RIM_Z - (geo.SIDE_GRIP_Z + geo.PALM_ABOVE_TIP)
+    assert pad_clear >= 0.004, f"the pads bite the lip ({pad_clear * 1e3:.1f} mm above them)"
+    assert palm_clear >= 0.005, f"the palm strikes the rim ({palm_clear * 1e3:.1f} mm)"
+
+
 def test_the_prompt_puts_the_jaw_line_on_the_tilt_axis() -> None:
-    """Seventeen runs were aimed by a sentence that had the wrist's axes swapped.
+    """The +x side grasp keeps the jaw line on world y and asks for a STRATEGY.
 
-    The prompt (and the governor comment behind it) claimed the pads separate along
-    the hand's OWN x, and told the agent to swing yaw to +/-1.57 so the tilt would
-    "rotate about the line joining the contacts". The USD says the opposite: both
-    finger joints are declared ``axis=X`` under a ``localRot0`` of +/-90 deg about x,
-    which resolves to hand **+y** / **-y**, and their colliders grow outward from an
-    inner face at the joint along y. The base quat (1,0,0,0) maps hand y onto world y
-    - the axis pitch turns about - so yaw=0 was already the tilt-safe line and the
-    quarter turn moved the grip INTO the tilt plane, onto the axis this rig's depth
-    readout gets 16 mm wrong (run 18: a pad closed on the rim wall at 10-22 mm).
-
-    The claim lives in prose, so the guard is on the prose: the axis sentence may not
-    come back, and the notes must still tell the wrist to stay upright.
+    run7 (2026-11-27) handed the model ``grasp_pitch=-1.25`` and
+    ``grasp_height=0.077``; it asserted both on every call, and when the arm could
+    not hold them it spent five hundred steps tuning a constant it had no way to
+    evaluate. Neither is knowable from an image on hardware, so the prompt names
+    neither: it says how to come at the cup, and the tool derives the numbers.
     """
     geo = _exec_runner_geometry()
     notes = geo.POUR_NOTES
     spec = geo.TASKS["pour"]
-    assert "KEEP YAW AT 0" in notes
-    assert "WRIST's own y" in notes
-    assert "UPRIGHT (yaw ~0)" in spec.instruction
-    for stale in ("own x", "yaw=+/-1.57", "yaw +/-1.57"):
-        assert stale not in notes, f"the reverted jaw-line claim is back: {stale!r}"
+    assert "SIDE GRASP" in notes
+    assert 'approach="side"' in notes
+    for leaked in (
+        f"grasp_pitch={spec.grasp_pitch:.2f}",
+        f"grasp_height={spec.grasp_height:.3f}",
+        "grasp_offset_x",
+        "grasp_yaw",
+        "pitch=+1.57",
+    ):
+        assert leaked not in notes, f"a control value leaked back into the prompt: {leaked!r}"
+    assert "world +x" in notes
+    assert "far-side (+x)" in spec.instruction
+    assert "ROLLING the wrist" in spec.instruction
+    assert "tilting it with the pitch dim" not in spec.instruction
+    assert "THE SEAT" not in notes
+    assert "43-49 mm gap" in notes
+    assert "hover aside, rotate" in notes
+    # The pour section names the roll, the window, and the side the mouth swings to.
+    assert "POUR GEOMETRY (ROLL, NOT PITCH)" in notes
+    assert "bowl's CENTRE" in notes
+    assert f"{1000 * geo.MOUTH_REACH:.0f} mm to -y of the bowl's CENTRE" in notes
+    assert "1.5 ~ 68" in notes
+    assert "not drift" in notes
+    for stale in (
+        "grasp_pitch=+1.57",
+        "wrist comes from the cup's +x side",
+        "bowl's arm-ward (-x) side",
+        "bowl's NEAR (-x) rim",
+        "sits arm-side (-x) of the cup",
+        "only past +1.6 down-and--x into the bowl",
+        "not 98 mm",
+        "own x",
+        "yaw=+/-1.57",
+        "yaw +/-1.57",
+        "UPRIGHT (yaw ~0)",
+        "mouth direction is (-sin(pitch)",
+        "mouth direction is (sin(pitch), 0, cos(pitch))",
+        "bowl must sit at smaller x",
+        # The pitch pour came back once already (run11): it must not creep back in.
+        "tilting it with the pitch dim",
+        "Sweep the pitch POSITIVE",
+        "(cos p, 0, -sin p)",
+        "bowl's centre",
+    ):
+        assert stale not in notes, f"the reverted side-grasp claim is back: {stale!r}"
         assert stale not in spec.instruction, stale
-    # The governor's own comment carries the same fact for whoever tunes it next.
     fsm = (_SCRIPTS / "grasp_fsm.py").read_text()
     assert "travel along the HAND's own y" in fsm
     assert "separate along the hand's own x" not in fsm
+
+
+def test_pour_census_reports_the_configured_grasp_root_drop(capsys: Any) -> None:
+    """The side-grasp diagnostic must not reuse the old upright root drop."""
+    geo = _exec_runner_geometry()
+    spec = geo.TASKS["pour"]
+    scene = {
+        "cube_2": SimpleNamespace(data=SimpleNamespace(root_pos_w=[[0.64, 0.0, 0.15]])),
+        "cube_3": SimpleNamespace(data=SimpleNamespace(root_pos_w=[[0.46, 0.0, 0.002]])),
+    }
+    for name, _, _ in geo._water_entities(spec):
+        scene[name] = SimpleNamespace(data=SimpleNamespace(root_pos_w=[[0.64, 0.0, 0.10]]))
+    emb = SimpleNamespace(_env=SimpleNamespace(unwrapped=SimpleNamespace(scene=scene)))
+
+    geo._pour_report(emb, spec)
+    side = capsys.readouterr().out
+    assert f"in the jaws ~{geo.POUR_Z - geo.SIDE_HELD_ROOT_DROP:.2f}" in side
+
+    legacy = SimpleNamespace(**vars(spec))
+    legacy.grasp_pitch = None
+    geo._pour_report(emb, legacy)
+    upright = capsys.readouterr().out
+    assert f"in the jaws ~{geo.POUR_Z - geo.HELD_ROOT_DROP:.2f}" in upright
+    # The two grips predict different jaw heights, so a census that reused one
+    # drop for both could not satisfy both lines above.
+    assert abs(geo.SIDE_HELD_ROOT_DROP - geo.HELD_ROOT_DROP) > 0.01, "the drops converged"
+
+
+def test_the_census_does_not_count_a_held_cup_as_poured(capsys: Any) -> None:
+    """A parcel over the bowl but up at jaw height is in the cup, not in the bowl.
+
+    The 2026-11-27 probe read 14/14 poured while every parcel sat at z~0.16 inside
+    the jaws of a cup held above the mouth: the census only ever looked at xy, and a
+    pour that never happens would have graded as a clean one.
+    """
+    geo = _exec_runner_geometry()
+    spec = geo.TASKS["pour"]
+    parcels = [name for name, _, _ in geo._water_entities(spec)]
+    scene = {
+        "cube_2": SimpleNamespace(data=SimpleNamespace(root_pos_w=[[0.66, 0.0, 0.14]])),
+        "cube_3": SimpleNamespace(data=SimpleNamespace(root_pos_w=[[0.72, 0.0, 0.002]])),
+    }
+    emb = SimpleNamespace(_env=SimpleNamespace(unwrapped=SimpleNamespace(scene=scene)))
+
+    for name in parcels:  # over the bowl's centre, but still held at jaw height
+        scene[name] = SimpleNamespace(data=SimpleNamespace(root_pos_w=[[0.72, 0.0, 0.160]]))
+    geo._pour_report(emb, spec)
+    held = capsys.readouterr().out
+    assert "0 in the bowl" in held
+    assert "still above its rim" in held
+
+    for name in parcels:  # the same parcels on the bowl's floor
+        scene[name] = SimpleNamespace(data=SimpleNamespace(root_pos_w=[[0.72, 0.0, 0.008]]))
+    geo._pour_report(emb, spec)
+    poured = capsys.readouterr().out
+    assert f"{len(parcels)} in the bowl" in poured
+    assert "still above its rim" not in poured
+
+
+def test_a_pitch_the_wrist_refused_is_named_before_it_is_pressed_again() -> None:
+    """run11's 600 wasted steps: the wall must say so, once, in words to act on.
+
+    The readback trailed the last pitch command by 0.32 rad (asked -0.20, reads
+    -0.52) with j5 on its limit, and every later command in that direction was
+    refused by the JOINTS, not by speed. So the governor refuses the NEXT push and
+    names the axis that still has travel.
+    """
+    import numpy as np
+
+    grasp_fsm = _load_grasp_fsm()
+    gov = grasp_fsm.GraspGovernor(
+        echo=False, close_max_z=0.115, close_in_place_max_z=0.12, release_max_z=0.13
+    )
+
+    def move(start: tuple[float, ...], end: tuple[float, ...], steps: int = 6) -> Any:
+        return np.linspace(np.array(start, dtype=float), np.array(end, dtype=float), steps)
+
+    gov._state.holding = True
+    gov._state.x, gov._state.y, gov._state.z = 0.66, -0.02, 0.21
+    gov._state.pitch = -0.52  # what the wrist actually delivered
+    base = (0.66, -0.02, 0.21, 0.71, -0.20, 0.0)  # the last command ended at pitch -0.20
+
+    msg = gov.pre_check(move(base, (0.66, -0.02, 0.21, 0.71, -0.04, 0.0)))
+    assert msg is not None, "pressing a walled pitch again must be refused, not played"
+    assert "short of the pitch" in msg
+    assert "ROLL" in msg and "1.2-1.5" in msg
+
+    # Same posture, rolling instead of pressing: legal.
+    assert gov.pre_check(move(base, (0.66, -0.02, 0.21, 0.95, -0.20, 0.0))) is None
+    # And so is righting the cup, which moves pitch AWAY from the wall.
+    assert gov.pre_check(move(base, (0.66, -0.02, 0.21, 0.71, -0.60, 0.0))) is None
 
 
 def test_a_gripper_that_stays_shut_is_not_read_as_a_close() -> None:
@@ -1434,14 +1927,86 @@ def test_a_tilted_grip_keeps_the_latch() -> None:
     assert st.slipping, "a 5 cm slide at a held tilt has to be a slip"
 
 
-def test_every_entity_cfg_built_by_the_runner_sets_prim_path() -> None:
+def test_a_side_grip_keeps_the_latch_without_false_slip() -> None:
+    """A horizontal grasp has a lateral root offset, not a hanging vertical drop."""
+    grasp_fsm = _load_grasp_fsm()
+    gov = grasp_fsm.GraspGovernor(
+        echo=False, jaw_window=0.075, grip_window=0.128, slip_sag=0.03, slip_drift=0.035
+    )
+    st = gov._state
+    st.x, st.y, st.z, st.pitch = 0.36, 0.0, 0.077, math.pi / 2
+    st.fingers = (0.0228, -0.0228)
+    gov._cube = (0.372, 0.0, 0.005, 0.0)
+    gov._update_hold()
+    assert st.holding and not st.slipping
+
+    # The rigid cup follows the hand upward without changing its relative pose.
+    st.z = 0.219
+    gov._cube = (0.372, 0.0, 0.147, 0.0)
+    gov._update_hold()
+    assert st.holding and not st.slipping
+
+    gov._cube = (gov._cube[0], gov._cube[1], gov._cube[2] - 0.05, 0.0)
+    gov._update_hold()
+    assert st.slipping
+
+
+def test_a_slip_that_settles_stops_being_a_slip() -> None:
+    """A still object is not a falling one, and the flag has to say so.
+
+    run8 armed the latch with the pads still closing (59.2 mm gap for a 46 mm cup),
+    the squeeze seated the cup a few millimetres off that first read, and the sensor
+    then reported SLIPPING for ~600 steps while the finger gap held steady at 46 mm.
+    The offsets are wrist-relative, so the cure the brief offered - lower the arm to
+    re-seat it - could never change them, and the only escape left was to set the cup
+    down, which toppled it and ended the trial. Displacement still decides "is it
+    between the pads"; only MOTION decides "is it falling".
+    """
+    import numpy as np
+
+    grasp_fsm = _load_grasp_fsm()
+    gov = grasp_fsm.GraspGovernor(
+        echo=False, jaw_window=0.075, grip_window=0.128, slip_sag=0.03, slip_drift=0.035
+    )
+    st = gov._state
+    st.x, st.y, st.z, st.pitch = 0.36, 0.0, 0.077, math.pi / 2
+    st.fingers = (0.0231, -0.0231)
+    gov._cube = (0.372, 0.0, 0.005, 0.0)
+    gov._update_hold()
+    assert st.holding and not st.slipping
+
+    # The cup seats 3 cm lower in the pads and stops there.
+    seated = (0.372, 0.0, 0.005 - 0.032, 0.0)
+    gov._cube = seated
+    gov._update_hold()
+    assert st.slipping, "a slide past the threshold in one observation is a slip"
+
+    # It has stopped. Raising is refused while it still reads as moving...
+    raise_path = np.tile([0.372, 0.0, 0.077, 0.0, math.pi / 2, 0.0], (5, 1))
+    raise_path[:, 2] = np.linspace(0.077, 0.117, 5)
+    msg = gov.pre_check(raise_path)
+    assert msg is not None and "MOVING in the grip" in msg
+
+    # ...and the same still reading clears it, with no arm motion at all.
+    for _ in range(grasp_fsm.SLIP_STILL_STEPS):
+        gov._cube = seated
+        gov._update_hold()
+    assert st.holding and not st.slipping, "a cup that stopped sliding still reads as sliding"
+    assert gov.pre_check(raise_path) is None, "the raise stayed refused after the slip settled"
+
+    # A grip that never moves is never a slip, however long it is held.
+    for _ in range(4 * grasp_fsm.SLIP_STILL_STEPS):
+        gov._cube = seated
+        gov._update_hold()
+        assert not st.slipping
+
     """No ``RigidObjectCfg(...)`` in the runner may skip ``prim_path``.
 
     The water parcels are the only entities the runner constructs from scratch
     (the props reuse the stock cube slots), and IsaacLab's cfg validator
     aborts the whole run when one lacks the required ``prim_path``.
     """
-    tree = ast.parse((_SCRIPTS / "run_general_task.py").read_text())
+    tree = ast.parse((_SCRIPTS / "pour_scene.py").read_text())
     built = [
         node
         for node in ast.walk(tree)
@@ -1464,7 +2029,7 @@ def _exec_runner_geometry() -> SimpleNamespace:
     the prompt text are pure data, so those top-level definitions are sliced out
     by name and exec'd.
     """
-    path = _SCRIPTS / "run_general_task.py"
+    path = _SCRIPTS / "pour_scene.py"
     wanted = {
         # The measured hand geometry block (every gate in TASKS is derived from it).
         "EE_FRAME_TO_HAND",
@@ -1481,8 +2046,20 @@ def _exec_runner_geometry() -> SimpleNamespace:
         "CUP_RIM_Z",
         "GRIP_SEAT_Z",
         "HELD_ROOT_DROP",
+        "SIDE_GRIP_Z",
+        "SIDE_GRIP_PITCH",
+        "SIDE_GRIP_OFFSET_X",
+        "SIDE_HELD_ROOT_DROP",
+        "MOUTH_REACH",
         "POUR_Z",
         "BOWL_R_OUT",
+        "CENSUS_BOWL_R",
+        "CENSUS_BOWL_Z",
+        "POUR_YAW_START",
+        "POUR_YAW_END",
+        "POUR_ROLL_STEP",
+        "POUR_PITCH_MAX_TILT",
+        "POUR_MIN_TILT",
         "_ROI_MARGIN",
         "EntitySpec",
         "WaterSpec",
@@ -1490,11 +2067,15 @@ def _exec_runner_geometry() -> SimpleNamespace:
         "_water_positions",
         "_water_entities",
         "_footprint",
+        "_bore_radius",
         "_layout",
+        "_look_at_ros",
+        "_near_camera_rig",
         "_blob_clashes",
         "POUR_NOTES",
         "TASKS",
         "_base_notes",
+        "_pour_report",
     }
     allowed_imports = {"__future__", "dataclasses", "math", "pathlib", "typing"}
     tree = ast.parse(path.read_text())
@@ -1543,6 +2124,94 @@ def test_combined_notes_fit_the_agent_character_limit() -> None:
         assert n <= 8 * 1024, f"task {name}: eval_notes is {n} characters (limit 8192)"
 
 
+def test_pour_budget_phases_fit_the_step_cap() -> None:
+    """The phase allowances the brief quotes have to fit the cap it also quotes.
+
+    ``_base_notes`` spells the cap out of ``spec.max_steps`` and lists the per-phase
+    costs next to it, but nothing checked one against the other, so they disagreed by
+    more than 2x on :main: - a 1300-step plan inside a 600-step episode. The side
+    grasp's bill then grew again when the align burst stopped turning inside the
+    target column: a real :side_grasp_probe: run spent 318 steps on align and 81 on
+    close before the cup was held (v9_servo_nodwell.log, HELD at 0.164 m), and the
+    staged lift that follows takes ~130 more - so a 600-step cap ended the episode
+    before the tilt ever started.
+    """
+    geo = _exec_runner_geometry()
+    spec = geo.TASKS["pour"]
+    budget = next(line for line in geo._base_notes(spec).splitlines() if line.startswith("BUDGET:"))
+    allowances = [int(n) for n in re.findall(r"~(\d+)", budget)]
+    assert len(allowances) == 4, f"expected four phase allowances in: {budget}"
+    assert allowances[0] >= 400, "align+close does not cover a measured side grasp (318 + 81)"
+    assert sum(allowances) <= spec.max_steps, f"over-commits the cap: {budget}"
+
+
+def test_look_at_ros_matches_the_known_camera_convention() -> None:
+    """The side-camera helper must agree with Isaac's established ROS rig."""
+    geo = _exec_runner_geometry()
+    # The shared rig's optical axis is (-sqrt(3)/2, 0, -1/2).
+    target = (1.0 - 2.0 * math.sqrt(3) / 2.0, 0.0, 0.4 - 1.0)
+    actual = geo._look_at_ros((1.0, 0.0, 0.4), target)
+    expected = (-0.61237, -0.61237, 0.35355, 0.35355)
+    dot = abs(sum(a * b for a, b in zip(actual, expected, strict=True)))
+    assert abs(dot - 1.0) < 1e-5  # the published rig constants are rounded
+    assert abs(sum(q * q for q in actual) - 1.0) < 1e-12
+    for position, look_at in (
+        ((0.0, 0.0, 1.0), (0.0, 0.0, 0.0)),
+        ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0)),
+    ):
+        try:
+            geo._look_at_ros(position, look_at)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("a degenerate look-at must be rejected")
+
+
+def test_near_camera_is_oblique_and_frames_the_work() -> None:
+    """The low close-up avoids the arm's sight line and keeps props/grasp in frame."""
+    geo = _exec_runner_geometry()
+    spec = geo.TASKS["pour"]
+    _roi, centre = geo._layout(spec)
+    rig = geo._near_camera_rig(centre)
+    eye = np.asarray(rig["pos"])
+    assert eye[0] > centre[0] + 0.10 and eye[1] > centre[1] + 0.30
+    assert eye[2] < centre[2] + 0.20  # stay below the palm instead of looking onto it
+    rotation = quat_xyzw_to_matrix(np.asarray(rig["rot"]))
+    forward = rotation[:, 2]
+    target = np.asarray((centre[0], centre[1], centre[2] + 0.035))
+    expected = target - eye
+    assert np.dot(forward, expected / np.linalg.norm(expected)) > 1.0 - 1e-12
+
+    focal = rig["focal_length"] / rig["horizontal_aperture"] * 512.0
+    points = [np.asarray(e.pos) for e in spec.entities]
+    points += [
+        np.asarray((e.pos[0], e.pos[1], e.pos[2] + geo.CUP_HEIGHT))
+        for e in spec.entities
+        if e.kind == "cup"
+    ]
+    # The carried cup's travel between the two props, at the heights the lift and the
+    # pour use. Derived from the spawns instead of literals: the props moved 100 mm
+    # outward on 2026-11-27 and a hand-written list keeps "passing" while framing a
+    # region neither prop occupies any more.
+    cup_x = next(e for e in spec.entities if e.kind == "cup").pos[0]
+    bowl_x = next(e for e in spec.entities if e.kind == "bowl").pos[0]
+    points += [
+        np.asarray((cup_x + frac * (bowl_x - cup_x), 0.0, z))
+        for frac in (0.0, 0.5, 1.0)
+        for z in (0.10, 0.16, 0.22, 0.32)
+    ]
+    for point in points:
+        camera = rotation.T @ (point - eye)
+        assert camera[2] > rig["clipping_range"][0]
+        u = 256.0 + focal * camera[0] / camera[2]
+        v = 256.0 + focal * camera[1] / camera[2]
+        assert 0.0 < u < 512.0 and 0.0 < v < 512.0, (point, u, v)
+
+    notes = geo._base_notes(spec)
+    assert "not base-frame directions" in notes
+    assert "watching near_rgb for the held cup" in notes
+
+
 def test_water_parcels_carry_a_prim_path_per_entity() -> None:
     """IsaacLab rejects a scene entity whose cfg has no ``prim_path``.
 
@@ -1578,7 +2247,10 @@ def test_water_parcels_carry_a_prim_path_per_entity() -> None:
         assert prim_path == f"{{ENV_REGEX_NS}}/{name}"
         # Still stacked where the spec says, above its inner floor and inside the
         # vessel (the cup-height fit is checked against make_cup in the liner test).
-        assert math.hypot(x - 0.55, y) <= spec.water.fill_radius + spec.water.radius
+        # The bore is a cone, so "inside" is judged at each parcel's own height.
+        assert math.hypot(x - 0.55, y) + spec.water.radius <= (
+            geo._bore_radius(spec.water, z) + 1e-9
+        )
         assert spec.water.z0 - 1e-9 <= z < spec.water.z0 + spec.water.layers * spec.water.spacing
 
 
@@ -1615,6 +2287,23 @@ def test_the_pour_task_frames_the_viewport_on_the_action() -> None:
     src = (_SCRIPTS / "run_general_task.py").read_text()
     assert "viewport_view=view" in src and "viewport_zoom=view_zoom" in src
     assert "--view-zoom" in src, "the escape hatch is part of the feature"
+
+
+def test_the_runner_ends_without_waiting_on_the_terminal() -> None:
+    """A trial must finish on its own: no verdict prompt, no "press Enter".
+
+    Both were stdin reads at the END of a trial, so an unattended run hung there
+    instead of closing - and the MP4s are only encoded by ``close()``, after the
+    wait. The verdict prompt is also the wrong place to judge this task: the
+    video is the evidence, and Isaac's own success term belongs to the
+    stack-cube task. ``--verdict`` keeps a grade recordable without stdin, via
+    the Grader protocol, which is exactly what the operator scorer reads; without
+    it the run stays ungraded and scores as failure.
+    """
+    src = (_SCRIPTS / "run_general_task.py").read_text()
+    assert 'grader="operator"' not in src
+    assert "spin_until_enter" not in src
+    assert "--verdict" in src, "the non-interactive grade is part of the feature"
 
 
 def test_the_layout_is_derived_from_the_spawns() -> None:
@@ -1663,12 +2352,15 @@ def test_the_layout_is_derived_from_the_spawns() -> None:
                 f"the window clips the {ent.semantic}: edge {edge} against its reach "
                 f"{distance} - that blob's centroid slides and the servo aims off it"
             )
-    # The footprint is whichever of the barrel and the water spread reaches further:
-    # today the parcels sit 18 mm off the axis inside a 25 mm barrel, so the cup wins
-    # - but the window is authored against the asset's widest claimant, so re-tuning
-    # the water grid cannot silently cut the blob it spawns inside.
+    # The footprint is whichever of the barrel and the water spread reaches further.
+    # Measured off the parcels that are actually spawned, not off a nominal radius:
+    # the bore is a cone now, so "the water's radius" depends on each layer's height
+    # and a single number would be a guess dressed as a bound.
     cup = next(e for e in spec.entities if e.kind == "cup")
-    water_reach = spec.water.fill_radius + spec.water.radius
+    water_reach = max(
+        math.hypot(x - cup.pos[0], y - cup.pos[1]) + spec.water.radius
+        for x, y, _z in geo._water_positions(cup.pos, spec.water)
+    )
     footprint = geo._footprint(cup.kind, spec.water)
     assert footprint >= geo.CUP_R_OUT - 1e-9 and footprint >= water_reach - 1e-9
     # A task with no water must not pay for a grid it does not have.
@@ -1701,23 +2393,29 @@ def test_the_layout_is_derived_from_the_spawns() -> None:
     moved = dataclasses.replace(
         spec,
         entities=tuple(
-            dataclasses.replace(e, pos=(0.47, 0.0, e.pos[2])) if e.slot == spec.target_slot else e
+            dataclasses.replace(e, pos=(0.36, 0.0, e.pos[2])) if e.slot == spec.target_slot else e
             for e in spec.entities
         ),
     )
     roi2, centre2 = geo._layout(moved)
-    assert centre2[0] > centre[0], "the framing must follow the props, not the author"
-    # The near edge chases the cup; the far edge belongs to the receiver and must NOT
-    # move just because the vessel did - the window is a union, not a shifted copy.
-    assert roi2[0] > x0, (roi, roi2)
+    assert centre2[0] < centre[0], "the framing must follow the props, not the author"
+    # The near edge chases the moved cup; the far edge belongs to the receiver and
+    # must NOT move just because the vessel did - the window is a union, not a shifted copy.
     assert abs(roi2[1] - x1) < 1e-9, (roi, roi2)
-    assert roi2[0] - 0.47 < -(footprint - 1e-9), "the moved cup must stay whole"
-    # Squeezed onto the receiver, the derivation says so out loud instead of letting
-    # the run find out: 0.52 leaves 40 mm of overlap between the two footprints.
+    assert roi2[0] < x0, (roi, roi2)
+    assert 0.36 - roi2[0] > footprint - 1e-9, "the moved cup must stay whole"
+    # Squeezed back onto the receiver, the derivation says so out loud instead of
+    # letting the run find out. Derived off the receiver's own x, not a literal: the
+    # props moved 100 mm outward on 2026-11-27 and a hardcoded spot silently stopped
+    # overlapping - the test passed for the wrong reason.
+    receiver = next(e for e in spec.entities if e.slot != spec.target_slot)
+    tight_x = receiver.pos[0] - 0.045
     tight = dataclasses.replace(
         moved,
         entities=tuple(
-            dataclasses.replace(e, pos=(0.52, 0.0, e.pos[2])) if e.slot == spec.target_slot else e
+            dataclasses.replace(e, pos=(tight_x, 0.0, e.pos[2]))
+            if e.slot == spec.target_slot
+            else e
             for e in moved.entities
         ),
     )

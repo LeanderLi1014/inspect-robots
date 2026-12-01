@@ -28,6 +28,24 @@ def test_step_clamps_to_per_step_limits() -> None:
     assert out[4] == 1.0
 
 
+def test_step_clamps_pitch_and_preserves_gripper() -> None:
+    servo = CartesianServo(ServoConfig(gain=1.0))
+    current = np.array([0.5, 0.0, 0.1, 0.0, 0.0, 1.0])
+    out = servo.step(current, np.array([0.5, 0.0, 0.1, 0.0, math.pi / 2]))
+    assert abs(out[4] - 0.05) < 1e-12
+    assert out[5] == 1.0
+
+
+def test_pitch_error_wraps_and_convergence_checks_it() -> None:
+    servo = CartesianServo(ServoConfig(gain=1.0))
+    current = np.array([0.5, 0.0, 0.1, 0.0, -3.1, 0.0])
+    target = np.array([0.5, 0.0, 0.1, 0.0, 3.3])
+    assert not servo.converged(current, target)
+    assert servo.step(current, target)[4] > current[4]
+    current[4] = 3.29
+    assert servo.converged(current, target)
+
+
 def test_step_is_proportional_below_the_cap() -> None:
     servo = CartesianServo(ServoConfig(gain=0.5))
     current = np.array([0.5, 0.0, 0.1, 0.0, 1.0])

@@ -208,6 +208,39 @@ real robot:
 inspect-robots "place the fork on the plate" --sim
 ```
 
+### Use one task in simulation and on a robot
+
+A task declares what the robot must do and which backend capabilities it needs.
+The embodiment supplies cameras, calibration, control, reset, and safety behavior.
+The policy and grasp tools sit between them, so the same benchmark can run against
+Isaac Sim or a configured ROS arm without embedding simulator coordinates in the task.
+
+Install the neutral pouring task, shared grasp tools, and your backend:
+
+```bash
+uv pip install inspect-robots-tasks inspect-robots-grasping
+uv pip install inspect-robots-isaacsim  # simulation
+# uv pip install inspect-robots-ros    # real robot through rosbridge
+```
+
+The `pour` task requires `rgb`, `metric_depth`, `camera_calibration`,
+`eef_pose_feedback`, `cartesian_control`, and `grasp_tools`. Compatibility checks
+reject a backend that does not declare all of them before `reset()` or robot motion.
+The task uses the `operator` grader; simulator telemetry does not define success.
+
+For Isaac Sim, the existing runner composes the neutral task with the Isaac scene:
+
+```bash
+source .env
+/media/li/1/isaac6_env/bin/python \
+  plugins/inspect-robots-isaacsim/scripts/run_general_task.py --task pour
+```
+
+For a real arm, configure the [ROS RGB-D and Cartesian interface](plugins/inspect-robots-ros/#rgb-d-cartesian-grasping)
+and bind the same `pour` task and a compatible policy. That interface is a prototype:
+controller limits, calibration, emergency stop, and reset behavior require separate
+hardware safety validation before any real motion.
+
 ### Browse your runs
 
 Every run writes an eval log; pass the whole directory to `view` and each log
@@ -334,7 +367,7 @@ the compatibility check without extra configuration.
 | [SO-ARM](https://github.com/TheRobotStudio/SO-ARM100) followers (SO-100 / SO-101) | `so_arm` | [inspect-robots-so101](https://github.com/robocurve/inspect-robots-so101) | 6-D `joint_pos` | `lerobot` |
 | WidowX 250S | `widowx` | [inspect-robots-widowx](https://github.com/robocurve/inspect-robots-widowx) | 7-D `eef_delta_pose` | `openvla`, `openpi` |
 | Seeed [reBot Arm B601-RS](https://github.com/Seeed-Projects/reBot-DevArm) | `b601` | [inspect-robots-b601](https://github.com/kyeshmz/inspect-robots-b601) | 7-D `joint_pos` (6 joints + gripper) | — |
-| Any ROS 1 or ROS 2 arm through rosbridge | `ros` | [inspect-robots-ros](plugins/inspect-robots-ros/) | `joint_pos`, width set by the joints you list | — |
+| Any ROS 1 or ROS 2 arm through rosbridge | `ros` | [inspect-robots-ros](plugins/inspect-robots-ros/) | `joint_pos`, or 6-D `eef_abs_pose` when configured | — |
 
 Trossen discontinued the WidowX 250S in July 2025. That adapter supports
 existing 250S rigs; the successor WidowX AI uses a different stack.
@@ -368,7 +401,7 @@ the compatibility check before anything moves, not mid-rollout.
   offer more (seeding, privileged success, rendering) via opt-in capabilities.
 - **Compatibility checked up front.** Before any rollout, the
   `(policy, embodiment)` pair is validated (action/observation spaces,
-  semantics, control rate, scene realizability) and fails fast if not.
+  semantics, control rate, scene realizability, task capabilities) and fails fast if not.
 - **Auditable.** Every run yields an immutable, schema-versioned `EvalLog`
   with the resolved config, git revision, and package versions. It is re-readable
   across releases and re-scorable offline.
@@ -414,6 +447,10 @@ shipped from this repo as separate packages:
 - **[inspect-robots-isaacsim](plugins/inspect-robots-isaacsim/)**: run evals
   against an [Isaac Lab](https://isaac-sim.github.io/IsaacLab/) simulation
   (`--embodiment isaacsim`).
+- **[inspect-robots-tasks](plugins/inspect-robots-tasks/)**: embodiment-neutral
+  benchmark tasks, including `pour`, with explicit capability requirements.
+- **[inspect-robots-grasping](plugins/inspect-robots-grasping/)**: shared RGB-D
+  perception and `servo_grasp` / `set_roi` tools for Isaac and ROS backends.
 - **[inspect-robots-xpolicylab](plugins/inspect-robots-xpolicylab/)**: drive
   any [XPolicyLab](https://github.com/XPolicyLab/XPolicyLab)-served policy.
   One adapter puts its zoo of 40+ VLAs (π0/π0.5, GR00T, OpenVLA-OFT, RDT-1B,

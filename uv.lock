@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.11"
 resolution-markers = [
     "python_full_version >= '3.15'",
@@ -11,8 +11,10 @@ members = [
     "inspect-robots",
     "inspect-robots-agent",
     "inspect-robots-capx",
+    "inspect-robots-grasping",
     "inspect-robots-isaacsim",
     "inspect-robots-ros",
+    "inspect-robots-tasks",
     "inspect-robots-voice",
     "inspect-robots-xpolicylab",
 ]
@@ -693,9 +695,9 @@ requires-dist = [
 provides-extras = ["dev"]
 
 [[package]]
-name = "inspect-robots-isaacsim"
-version = "0.1.1"
-source = { editable = "plugins/inspect-robots-isaacsim" }
+name = "inspect-robots-grasping"
+version = "0.1.0"
+source = { editable = "plugins/inspect-robots-grasping" }
 dependencies = [
     { name = "inspect-robots" },
     { name = "numpy" },
@@ -721,11 +723,44 @@ requires-dist = [
 provides-extras = ["dev"]
 
 [[package]]
+name = "inspect-robots-isaacsim"
+version = "0.1.1"
+source = { editable = "plugins/inspect-robots-isaacsim" }
+dependencies = [
+    { name = "inspect-robots" },
+    { name = "inspect-robots-grasping" },
+    { name = "inspect-robots-tasks" },
+    { name = "numpy" },
+]
+
+[package.optional-dependencies]
+dev = [
+    { name = "mypy" },
+    { name = "pytest" },
+    { name = "pytest-cov" },
+    { name = "ruff" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "inspect-robots", editable = "." },
+    { name = "inspect-robots-grasping", editable = "plugins/inspect-robots-grasping" },
+    { name = "inspect-robots-tasks", editable = "plugins/inspect-robots-tasks" },
+    { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.11" },
+    { name = "numpy", specifier = ">=1.24" },
+    { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
+    { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=5.0" },
+    { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.6" },
+]
+provides-extras = ["dev"]
+
+[[package]]
 name = "inspect-robots-ros"
 version = "0.1.0"
 source = { editable = "plugins/inspect-robots-ros" }
 dependencies = [
     { name = "inspect-robots" },
+    { name = "inspect-robots-grasping" },
     { name = "numpy" },
     { name = "pillow" },
     { name = "websockets" },
@@ -742,6 +777,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "inspect-robots", editable = "." },
+    { name = "inspect-robots-grasping", editable = "plugins/inspect-robots-grasping" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.11" },
     { name = "numpy", specifier = ">=1.24" },
     { name = "pillow", specifier = ">=10" },
@@ -749,6 +785,32 @@ requires-dist = [
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=5.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.6" },
     { name = "websockets", specifier = ">=12" },
+]
+provides-extras = ["dev"]
+
+[[package]]
+name = "inspect-robots-tasks"
+version = "0.1.0"
+source = { editable = "plugins/inspect-robots-tasks" }
+dependencies = [
+    { name = "inspect-robots" },
+]
+
+[package.optional-dependencies]
+dev = [
+    { name = "mypy" },
+    { name = "pytest" },
+    { name = "pytest-cov" },
+    { name = "ruff" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "inspect-robots", editable = "." },
+    { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.11" },
+    { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
+    { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=5.0" },
+    { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.6" },
 ]
 provides-extras = ["dev"]
 

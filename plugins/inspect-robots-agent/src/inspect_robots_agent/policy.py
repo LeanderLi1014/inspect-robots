@@ -127,6 +127,13 @@ _EVAL_NOTES_TEXT_LIMIT = 8 * 1024
 # Native action units: 0.1 mm for eef_pos, 0.1 mrad for joints.
 _TARGET_REACHED_TOLERANCE = 1e-4
 
+# How many automatic phases one tool call may chain before control returns to the
+# model. A skill that splits itself into phases (hover, lower, insert, close) uses
+# one hop per phase; the cap keeps a skill that always arms another phase from
+# looping forever without a model turn. The side grasp needs four hops, so the cap
+# is that plus one: a chain that would have needed a fifth is a bug, not a grasp.
+_AUTO_CONTINUE_LIMIT = 5
+
 _SYSTEM_TEMPLATE = """You are controlling a real robot embodiment named {name!r} \
 through tool calls. Each observation message gives you the current \
 proprioceptive state and camera images, and after your first move the \
@@ -327,6 +334,10 @@ class _PendingMotion:
     issued_step: object
     chunk_len: int
     target: npt.NDArray[np.float64] | None
+    #: What the move was, when it did not come from a model turn (an automatic
+    #: skill phase). Prefixed to the narration so the next turn knows why the
+    #: robot moved between two tool calls it did not make.
+    note: str | None = None
 
 
 @dataclass(frozen=True, eq=False)
@@ -921,6 +932,8 @@ class LLMAgentPolicy(PolicyBase):
         self._pending: _PendingCapture | None = None
         self._pending_motion: _PendingMotion | None = None
         self._pending_sleep: _PendingSleep | None = None
+        #: A skill phase waiting for the chunk just returned to finish playing.
+        self._auto_continue: tuple[str, dict[str, Any], int] | None = None
         self._trial_started: float | None = None
         self._revealed: set[str] = set()
         self._max_steps: int | None = None
@@ -1002,6 +1015,7 @@ class LLMAgentPolicy(PolicyBase):
         self._pending = None
         self._pending_motion = None
         self._pending_sleep = None
+        self._auto_continue = None
         self._trial_started = self._clock()
         self._revealed.clear()
 
@@ -1071,6 +1085,12 @@ class LLMAgentPolicy(PolicyBase):
                 "LLMAgentPolicy.act() before bind(); run it through eval() or call "
                 "policy.bind(embodiment.info) first"
             )
+        # A skill that split itself into phases gets its next one here, on the
+        # observation produced by the chunk it just played - the measurement the
+        # model could only make a turn later, and with a stale readback.
+        resumed = self._resume_tool_call(observation)
+        if resumed is not None:
+            return resumed
         depth = resolve_depth(observation) if self._depth == "render" else {}
         self._revealed.clear()
         reveal: tuple[str, ...] | None = None
@@ -1298,6 +1318,15 @@ class LLMAgentPolicy(PolicyBase):
                                 chunk = result.chunk
                                 target = result.target
                                 sleep_request = result.sleep
+                                if result.auto_continue is not None:
+                                    # The skill wants one more phase after this
+                                    # chunk; arm it now so act() runs it without
+                                    # asking the model.
+                                    self._auto_continue = (
+                                        call.name,
+                                        dict(result.auto_continue),
+                                        1,
+                                    )
                                 stopped = chunk.terminal is not None
                                 if stopped:
                                     # A terminal tool may stop without a hold action;
@@ -1385,6 +1414,46 @@ class LLMAgentPolicy(PolicyBase):
             raise RuntimeError(f"forced give_up failed: {result.error}")
         return result.chunk
 
+    def _resume_tool_call(self, observation: Observation) -> ActionChunk | None:
+        """Run the phase a skill armed after its chunk finished playing.
+
+        Returns that phase's chunk, or ``None`` when nothing is armed or the phase
+        refused to move - then its reason goes into the conversation as a message
+        the model reads on this same turn, so a refusal never ends the trial
+        silently and never strands a moved robot unmentioned.
+        """
+        armed = self._auto_continue
+        if armed is None or self._adapter is None:
+            return None
+        name, arguments, hop = armed
+        self._auto_continue = None
+        result = self._adapter.tools.execute(name, json.dumps(arguments), observation)
+        if result.chunk is None:
+            reason = result.error or "no action returned"
+            self._echo(f"[agent] -- {name} (auto {hop}): {reason}")
+            self._messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"Automatic phase {hop} of {name} refused to move: {reason} "
+                        "Decide what to do next from this observation."
+                    ),
+                }
+            )
+            return None
+        if hop < _AUTO_CONTINUE_LIMIT and result.auto_continue is not None:
+            self._auto_continue = (name, dict(result.auto_continue), hop + 1)
+        self._echo(f"[agent] -- {name} (auto {hop}): {result.note}")
+        # Replaces the previous phase's narration: this note already says what the
+        # earlier phase measured and why this move follows from it.
+        self._pending_motion = _PendingMotion(
+            issued_step=observation.extra.get("env_step"),
+            chunk_len=len(result.chunk),
+            target=result.target,
+            note=f"Automatic phase {hop} of {name}: {result.note}",
+        )
+        return result.chunk
+
     def _motion_narration(
         self,
         motion: _PendingMotion,
@@ -1425,6 +1494,8 @@ class LLMAgentPolicy(PolicyBase):
                     )
                 else:
                     narration += " Target reached."
+        if motion.note is not None:
+            narration = motion.note + " " + narration
         return narration + _replan_note(observation)
 
     def _echo(self, text: str) -> None:

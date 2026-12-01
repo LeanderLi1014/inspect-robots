@@ -160,6 +160,30 @@ def test_action_semantics_joint_delta_and_dim_labels() -> None:
     assert ActionSemantics(control_mode="joint_pos").dim_labels is None
 
 
+def test_yaw_pitch_semantics_requires_named_yaw_and_pitch_dimensions() -> None:
+    labels = ("x", "y", "z", "yaw", "pitch", "gripper")
+    assert (
+        ActionSemantics("eef_abs_pose", rotation_repr="yaw_pitch", dim_labels=labels).rotation_repr
+        == "yaw_pitch"
+    )
+    with pytest.raises(ValueError, match=r"yaw_pitch.*dim_labels"):
+        ActionSemantics("eef_abs_pose", rotation_repr="yaw_pitch")
+    with pytest.raises(ValueError, match=r"yaw_pitch.*yaw.*pitch"):
+        ActionSemantics(
+            "eef_abs_pose",
+            rotation_repr="yaw_pitch",
+            dim_labels=("x", "y", "z", "roll", "gripper"),
+        )
+    with pytest.raises(ValueError, match=r"yaw_pitch.*yaw.*pitch"):
+        ActionSemantics(
+            "eef_abs_pose",
+            rotation_repr="yaw_pitch",
+            dim_labels=("x", "y", "z", "yaw", "yaw", "gripper"),
+        )
+    with pytest.raises(ValueError, match=r"yaw_pitch.*eef_abs_pose"):
+        ActionSemantics("eef_delta_pose", rotation_repr="yaw_pitch", dim_labels=labels)
+
+
 def test_box_validates_dim_labels_length() -> None:
     labeled = ActionSemantics(control_mode="joint_pos", dim_labels=("a", "b", "c"))
     with pytest.raises(ValueError, match="dim_labels"):
@@ -447,6 +471,15 @@ def test_task_validation_and_scorer_names() -> None:
         )
     with pytest.raises(ConfigError, match="max_steps"):
         Task(name="t", scenes=[scene], scorer="success_at_end", max_steps=0)
+    for invalid in ({"rgb"}, frozenset({""}), frozenset({1})):
+        with pytest.raises(ConfigError, match="required_capabilities"):
+            Task(
+                name="t",
+                scenes=[scene],
+                scorer="success_at_end",
+                max_steps=5,
+                required_capabilities=invalid,  # type: ignore[arg-type]
+            )
     with pytest.raises(ConfigError, match="Epochs count"):
         Task(name="t", scenes=[scene], scorer="success_at_end", max_steps=5, epochs=0)
     for invalid_count in (0, -1, True, False, 2.5, "1"):

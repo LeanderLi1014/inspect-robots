@@ -46,7 +46,7 @@ from inspect_robots.types import Action, ActionChunk, Observation, Termination
 
 _DISPLACEMENT_MODES = frozenset({"eef_delta_pos", "eef_delta_pose", "joint_delta"})
 _POSE_MODES = frozenset({"eef_abs_pose", "eef_delta_pose"})
-_SAFE_ROT = frozenset({"none", "rot6d"})
+_SAFE_ROT = frozenset({"none", "rot6d", "yaw_pitch"})
 
 _FALLBACK_HZ = 10.0
 _MAX_DURATION_S = 10.0
@@ -57,6 +57,18 @@ _RELATIVE_HEADROOM = 1e-6
 _SLEEP_MAX_S = 180.0
 #: Readback-minus-setpoint offsets below this are measurement noise, not listed.
 _SETPOINT_OFFSET_MIN = 5e-3
+#: A chunk that played to its last waypoint and still left the readback this far
+#: off did not fail to track - it never got there. The setpoint it never reached
+#: is then dropped (``_drop_unreached``): keeping it means the next move commands
+#: the unreached attitude again from its first waypoint, because unnamed
+#: dimensions sit at the held setpoint, not at the readback.
+_SETPOINT_STALL_TRANSLATION = 2e-2  # m: the x/y/z dims of a pose space
+_SETPOINT_STALL_ROTATION = 0.10  # rad: every other controlled dim
+#: A path whose whole span stays inside these is a nudge in place (a close, a
+#: re-sent target rather than a motion): the only move that cannot leave a pose
+#: the arm failed to reach, and so the only one refused after a stall.
+_IN_PLACE_TRANSLATION = 5e-3
+_IN_PLACE_ROTATION = 0.05
 _HINDSIGHT_DESCRIPTION = (
     "What do you know now that you wish you had known at the start of this episode? "
     "Concrete, transferable facts about this rig, task, or embodiment (camera mounting "
@@ -102,6 +114,13 @@ class ToolResult:
     target: npt.NDArray[np.float64] | None = None
     #: Seconds a validated ``sleep`` holds the current setpoint (its chunk is in ``chunk``).
     sleep: float | None = None
+    #: Arguments for one more call to the same tool, made the moment this chunk
+    #: finishes playing, with no model turn in between. A tool gets exactly one
+    #: observation, at call time, so it cannot see the pose its own chunk
+    #: produces; a skill that has to measure before its next move (approach, then
+    #: descend, then close) splits itself into phases and hands the next phase's
+    #: arguments back here. ``None`` keeps the ordinary one-call-one-chunk flow.
+    auto_continue: dict[str, Any] | None = None
 
 
 #: Runs one tool call: its decoded arguments object and the current observation.
@@ -200,12 +219,14 @@ class ControlTools:
         high: npt.NDArray[np.float64],
         step_limits: npt.NDArray[np.float64],
         pose: bool = False,
+        yaw_index: int | None = None,
         images: str = "always",
         cameras: tuple[str, ...] = (),
         pre_check: PreCheck | None = None,
     ):
         self._absolute = absolute
         self._pose = pose
+        self._yaw_index = yaw_index
         self._labels = labels
         self._index_by_label = {label: i for i, label in enumerate(labels)}
         self._state_key = state_key
@@ -232,6 +253,9 @@ class ControlTools:
         #: The last absolute move's waypoints and the ``env_step`` it was issued
         #: at, until the next observation shows how much of it played.
         self._in_flight: tuple[tuple[npt.NDArray[np.float64], ...], int | None] | None = None
+        #: The per-dimension misses of a chunk that never reached its setpoint,
+        #: rendered for the policy until a new target replaces it.
+        self._stall: str | None = None
         if absolute:
             self._positive_limits = np.zeros_like(high)
             self._negative_limits = np.zeros_like(low)
@@ -257,8 +281,9 @@ class ControlTools:
             return []
         self._settle(observation)
         held = self._held_target
+        stall = self._stall_lines()
         if held is None:
-            return ["setpoint: none yet; the first move starts from the readback."]
+            return ["setpoint: none yet; the first move starts from the readback.", *stall]
         rounded = np.round(held, 4).tolist()
         pairs = " ".join(
             f"{label}={value}" for label, value in zip(self._labels, rounded, strict=True)
@@ -266,21 +291,17 @@ class ControlTools:
         lines = [f"setpoint: {pairs}"]
         raw_state = observation.state.get(self._state_key) if self._state_key else None
         if raw_state is None:
-            return lines
+            return [*lines, *stall]
         state = np.asarray(raw_state, dtype=np.float64)
         if state.shape != held.shape or not bool(np.all(np.isfinite(state))):
-            return lines
-        offsets = state - held
-        notable = [
-            f"{label}={offset:+.4f}"
-            for label, offset in zip(self._labels, offsets.tolist(), strict=True)
-            if abs(offset) >= _SETPOINT_OFFSET_MIN
-        ]
+            return [*lines, *stall]
+        offsets = self._angled_offsets(state, held)
+        notable = self._offset_text(offsets)
         if notable:
-            lines.append("readback minus setpoint: " + " ".join(notable))
+            lines.append("readback minus setpoint: " + notable)
         else:
             lines.append(f"readback minus setpoint: none over {_SETPOINT_OFFSET_MIN:g}.")
-        return lines
+        return [*lines, *stall]
 
     def start_trial(self) -> None:
         """Forget the held target so the next move starts from the measured state.
@@ -290,6 +311,35 @@ class ControlTools:
         """
         self._held_target = None
         self._in_flight = None
+        self._stall = None
+
+    def _angled_offsets(
+        self, state: npt.NDArray[np.float64], held: npt.NDArray[np.float64]
+    ) -> npt.NDArray[np.float64]:
+        """``state - held`` with the yaw dimension on its shortest signed turn."""
+        offsets = np.subtract(state, held)
+        if self._yaw_index is not None:
+            offsets[self._yaw_index] = _shortest_angle(offsets[self._yaw_index])
+        return offsets
+
+    def _offset_text(self, offsets: npt.NDArray[np.float64]) -> str:
+        """The offsets a reader should see, dropping magnitudes that are just noise."""
+        return " ".join(
+            f"{label}={offset:+.4f}"
+            for label, offset in zip(self._labels, offsets.tolist(), strict=True)
+            if abs(offset) >= _SETPOINT_OFFSET_MIN
+        )
+
+    def _stall_lines(self) -> list[str]:
+        """Explain a dropped setpoint, once it is known the arm never reached it."""
+        if self._stall is None:
+            return []
+        return [
+            f"STALLED: the last chunk played to its end and stopped short of its setpoint "
+            f"({self._stall}), so that setpoint was dropped - the arm holds the pose it "
+            "actually reached and unnamed dimensions follow it. Do not close on it and do "
+            "not rotate or lift from it: clear the object, then re-align from here"
+        ]
 
     def _settle(self, observation: Observation) -> None:
         """Pull the held target back to what played when the last move was cut short.
@@ -311,6 +361,7 @@ class ControlTools:
         if isinstance(issued, int) and isinstance(arriving, int) and not isinstance(arriving, bool):
             played = arriving - issued
             if played >= len(waypoints):
+                self._drop_unreached(waypoints[-1], observation)
                 return
             if played >= 1:
                 self._held_target = waypoints[played - 1].copy()
@@ -320,6 +371,53 @@ class ControlTools:
             return
         if "replan" in observation.extra:
             self._held_target = None
+
+    def _drop_unreached(self, final: npt.NDArray[np.float64], observation: Observation) -> None:
+        """Forget a setpoint the whole chunk played out without reaching.
+
+        A contributed chunk - the visual servo, above all - is built open loop:
+        it integrates the ideal tracker and then plays the whole burst, so its
+        last waypoint is where the arm *should* be, not where it is. When the
+        arm stalls (a wrist folded into a joint limit, a pad resting on the
+        object) the miss is centimetres and radians, and ``move_to`` builds
+        every *unnamed* dimension at the held setpoint from its first waypoint.
+        So the next "back straight out at constant height" re-commands the roll
+        the arm never reached: a 0.42 rad snap between the readback and waypoint
+        one, at grip height, beside the object. No governor gate sees it - the
+        path itself never changes - and on the 2026-11-26 pour the solver
+        answered with a 20 cm sweep that plunged 13 cm into the table and
+        knocked the cup over.
+
+        A setpoint that was not reached must therefore not stay held: dropping
+        it makes the next move start from the readback, which is where the arm
+        and whatever it is beside actually are.
+        """
+        if self._state_key is None:
+            return
+        raw = observation.state.get(self._state_key)
+        if raw is None:
+            return
+        state = np.asarray(raw, dtype=np.float64)
+        final = np.asarray(final, dtype=np.float64)
+        if state.shape != final.shape or not bool(np.all(np.isfinite(state))):
+            return
+        offsets = self._angled_offsets(state, final)
+        if not self._stalled(offsets):
+            return
+        self._held_target = None
+        self._stall = self._offset_text(offsets)
+
+    def _stalled(self, offsets: npt.NDArray[np.float64]) -> bool:
+        """True when some dimension missed its setpoint by more than tracking lag."""
+        for index, value in enumerate(offsets.tolist()):
+            limit = (
+                _SETPOINT_STALL_TRANSLATION
+                if self._pose and index < 3
+                else _SETPOINT_STALL_ROTATION
+            )
+            if abs(float(value)) > limit:
+                return True
+        return False
 
     def track(self, chunk: ActionChunk, observation: Observation) -> None:
         """Adopt a chunk built outside these tools (a contributed tool) as the motion in flight.
@@ -346,6 +444,7 @@ class ControlTools:
                 return
             waypoints.append(np.clip(data, self._low, self._high))
         self._held_target = waypoints[-1].copy()
+        self._stall = None
         issued = observation.extra.get("env_step")
         self._in_flight = (
             tuple(waypoints),
@@ -428,9 +527,15 @@ class ControlTools:
                 "each arm uses its own base frame and axes may differ between "
                 "arms depending on mounting. Rotation dimensions are absolute "
                 "targets measured relative to the trial's start orientation "
-                "(0 means the start orientation) and interpolate linearly "
-                "without wrapping, so prefer intermediate values for large "
-                "rotations. " + self._bounds_text
+                "(0 means the start orientation). "
+                + (
+                    "Yaw takes the shortest angular path and may wrap at +/-pi; "
+                    "pitch interpolates linearly. "
+                    if self._yaw_index is not None
+                    else "Rotation dimensions interpolate linearly without wrapping, "
+                    "so prefer intermediate values for large rotations. "
+                )
+                + self._bounds_text
             )
             values_key = "targets"
         elif self._absolute:
@@ -568,6 +673,8 @@ class ControlTools:
             difference = np.abs(np.subtract(target, state))
         except Exception:  # pragma: no cover
             return None
+        if self._yaw_index is not None:
+            difference[self._yaw_index] = abs(_shortest_angle(difference[self._yaw_index]))
         if difference.shape != state.shape or not bool(np.all(np.isfinite(difference))):
             return None
         index = int(np.argmax(difference))
@@ -725,7 +832,12 @@ class ControlTools:
         ratios: list[float] = []
         with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
             for index in named_indices:
-                distance = np.abs(np.subtract(target[index], current[index]))
+                difference = np.subtract(target[index], current[index])
+                distance = (
+                    abs(_shortest_angle(float(difference)))
+                    if index == self._yaw_index
+                    else abs(difference)
+                )
                 limit = self._step_limits[index]
                 if distance > 0 and limit > 0:
                     ratios.append(float(np.divide(distance, limit)))
@@ -742,13 +854,33 @@ class ControlTools:
         # briefly command the tracking sag, e.g. loosen a gripper squeeze.
         start = target.copy()
         start[named_indices] = current[named_indices]
+        delta = target - start
+        yaw_delta = (
+            _shortest_angle(float(delta[self._yaw_index])) if self._yaw_index is not None else None
+        )
         fractions = np.linspace(1.0 / steps, 1.0, steps)
-        actions = [
-            Action(data=np.clip(start + (target - start) * fraction, self._low, self._high))
-            for fraction in fractions
-        ]
+        actions: list[Action] = []
+        for fraction in fractions:
+            data = np.clip(start + delta * fraction, self._low, self._high)
+            if self._yaw_index is not None and yaw_delta is not None:
+                yaw = float(start[self._yaw_index]) + yaw_delta * float(fraction)
+                data[self._yaw_index] = _yaw_in_bounds(
+                    yaw,
+                    float(self._low[self._yaw_index]),
+                    float(self._high[self._yaw_index]),
+                )
+            actions.append(Action(data=data))
         actions[-1] = Action(data=np.clip(target.copy(), self._low, self._high))
         clipped_target = np.clip(target.copy(), self._low, self._high)
+        if self._stall is not None and self._in_place(actions):
+            return ToolResult(
+                error=(
+                    f"the last alignment stopped short of its setpoint ({self._stall}), so "
+                    "the arm is not where that aim left it: a close or a nudge in place here "
+                    "grabs air or the object's rim. Re-align from here (servo_grasp), or move "
+                    "clear of the object and aim again"
+                )
+            )
         if self._pre_check is not None:
             waypoints: npt.NDArray[np.float64] = np.asarray(
                 np.stack([action.data for action in actions]),
@@ -758,6 +890,7 @@ class ControlTools:
             if message := self._pre_check(waypoints):
                 return ToolResult(error="pre-check rejected this motion: " + message)
         self._held_target = clipped_target.copy()
+        self._stall = None
         issued = observation.extra.get("env_step")
         self._in_flight = (
             tuple(np.asarray(action.data, dtype=np.float64).copy() for action in actions),
@@ -800,6 +933,22 @@ class ControlTools:
                 )
         actions = [Action(data=per_step.copy()) for _ in range(steps)]
         return self._success(actions, steps)
+
+    def _in_place(self, actions: list[Action]) -> bool:
+        """True when the path does not move the arm itself.
+
+        The jaws are not part of the pose: a close taken where the arm actually
+        stands is exactly the move a stall has to refuse, so its dimension is
+        skipped and only the placement dimensions are measured.
+        """
+        path = np.stack([np.asarray(action.data, dtype=np.float64) for action in actions])
+        for index, _label in enumerate(self._labels):
+            if "gripper" in _label:
+                continue
+            limit = _IN_PLACE_TRANSLATION if self._pose and index < 3 else _IN_PLACE_ROTATION
+            if float(np.ptp(path[:, index])) > limit:
+                return False
+        return True
 
     def _cap_error(self) -> ToolResult:
         return ToolResult(
@@ -982,6 +1131,7 @@ def control_tools(
         for label, lo, hi in zip(labels, low64.tolist(), high64.tolist(), strict=False)
     )
     bounds_text = f"Per-dimension bounds: {pairs}."
+    yaw_index = labels.index("yaw") if semantics.rotation_repr == "yaw_pitch" else None
 
     return ControlTools(
         absolute=absolute,
@@ -994,10 +1144,25 @@ def control_tools(
         high=high64,
         step_limits=step_limits,
         pose=mode in _POSE_MODES,
+        yaw_index=yaw_index,
         images=images,
         cameras=tuple(camera.name for camera in observation_space.cameras),
         pre_check=pre_check,
     )
+
+
+def _shortest_angle(delta: float) -> float:
+    """Return the representative of an angular difference in ``[-pi, pi)``."""
+    return (delta + math.pi) % (2.0 * math.pi) - math.pi
+
+
+def _yaw_in_bounds(value: float, low: float, high: float) -> float:
+    """Choose an equivalent yaw inside the action's finite bounds."""
+    if value < low:
+        value += 2.0 * math.pi * math.ceil((low - value) / (2.0 * math.pi))
+    if value > high:
+        value -= 2.0 * math.pi * math.ceil((value - high) / (2.0 * math.pi))
+    return min(max(value, low), high)
 
 
 def termination_tools(control: ControlTools) -> ToolLibrary:

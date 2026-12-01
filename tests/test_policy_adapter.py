@@ -10,6 +10,7 @@ import pytest
 
 from inspect_robots import eval as ir_eval
 from inspect_robots.errors import ConfigError
+from inspect_robots.guard import DeltaLimitGuard
 from inspect_robots.mock import CubePickEmbodiment
 from inspect_robots.policy_adapter import (
     PolicyAdapter,
@@ -77,6 +78,26 @@ def test_the_adapter_satisfies_the_protocol_and_lists_tools_in_order() -> None:
     assert len(adapter.tools) == 5
     result = adapter.tools.execute("wave", "{}", Observation())
     assert result.note == "waved"
+
+
+def test_yaw_pitch_embodiment_binds_tools_and_default_delta_guard() -> None:
+    labels = ("x", "y", "z", "yaw", "pitch", "gripper")
+    info = replace(
+        _info(),
+        action_space=Box(
+            shape=(6,),
+            low=np.array([0.1, -0.3, 0.0, -np.pi, 0.0, 0.0]),
+            high=np.array([0.7, 0.3, 0.6, np.pi, 2.2, 1.0]),
+            semantics=ActionSemantics("eef_abs_pose", rotation_repr="yaw_pitch", dim_labels=labels),
+        ),
+        observation_space=ObservationSpace(
+            state=StateSpec(fields=(StateField(key="eef", shape=(6,)),))
+        ),
+    )
+    adapter = ToolAdapter()
+    adapter.bind(info)
+    assert adapter.tools.names == ("move_to", "done", "give_up", "sleep")
+    assert DeltaLimitGuard(info.action_space).config()["mode"] == "absolute"
 
 
 def test_contributed_tools_cannot_shadow_built_in_ones() -> None:

@@ -84,6 +84,33 @@ jobs:
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
 
+  publish-neutral:
+      name: publish inspect-robots-${{ matrix.package }}
+      needs: [cut]
+      if: ${{ !cancelled() && (github.event_name == 'release' || needs.cut.result == 'success') }}
+      runs-on: ubuntu-latest
+      strategy:
+        fail-fast: false
+        matrix:
+          include:
+            - package: grasping
+            - package: tasks
+      environment: pypi-${{ matrix.package }}
+      permissions:
+        id-token: write
+      steps:
+        - uses: actions/checkout@v5
+          with:
+            ref: ${{ needs.cut.outputs.tag || github.ref }}
+        - name: Install uv
+          uses: astral-sh/setup-uv@v5
+        - name: Build sdist + wheel
+          run: uv build --package inspect-robots-${{ matrix.package }}
+        - name: Publish to PyPI
+          uses: pypa/gh-action-pypi-publish@release/v1
+          with:
+            skip-existing: true
+
   publish-isaacsim:
     name: publish inspect-robots-isaacsim
     needs: [cut]
