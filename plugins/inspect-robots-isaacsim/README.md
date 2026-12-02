@@ -121,11 +121,13 @@ reused buffers (`.astype`), so a step loop holds no growing references — a
 
 ## Demo
 
+![A cup-pour cycle at 2x speed, from the wrist camera](docs/media/cup-pour-loop.gif)
+
 A recorded episode of a language-model policy grasping a cup by its body,
 pouring its contents into a bowl and setting the cup back down — driven from
 depth-camera perception, with no object pose handed to the policy. See the
-[walkthrough](docs/cup-pour-demo.md) for the videos, what each phase does, and
-what the demo deliberately does not claim.
+[walkthrough](docs/cup-pour-demo.md) for the full-speed videos, what each phase
+does, and what the demo deliberately does not claim.
 
 ## Develop / test
 

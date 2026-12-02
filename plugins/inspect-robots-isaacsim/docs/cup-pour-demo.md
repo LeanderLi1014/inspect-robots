@@ -9,12 +9,21 @@ The recording is one unedited episode. Nothing is scripted per frame — the
 policy reads sensor lines and images, and issues one absolute end-effector
 pose at a time.
 
-![Six stages of the run: approach, grasp, lift, tip, pour, set down](media/cup-pour-stages.jpg)
+![The full cycle at 2x speed: approach, grasp, lift, tip, pour, set down](media/cup-pour-loop.gif)
 
-- **[Full sequence, wide view](media/cup-pour-sequence.mp4)** — the Isaac
-  viewport, 42 s.
+*The whole cycle from the wrist camera, played at 2x. Full-speed recordings
+below.*
+
+- **[Sequence, wide view](media/cup-pour-sequence.mp4)** — the Isaac viewport,
+  42 s, 1280x720.
 - **[Close-up](media/cup-pour-closeup.mp4)** — the wrist-mounted near camera,
   the same episode, where the grip and the pour are actually visible.
+- **[Six stills](media/cup-pour-stages.jpg)** — the same stages as a contact
+  sheet.
+
+> GitHub renders neither of the MP4s inline: the links open the file page, and
+> the download button there plays or saves it. The loop above is a GIF for
+> exactly that reason.
 
 ## What the recording shows
 
