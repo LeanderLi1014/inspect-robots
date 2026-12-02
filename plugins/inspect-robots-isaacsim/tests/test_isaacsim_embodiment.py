@@ -652,8 +652,14 @@ def test_info_describes_franka_eef_abs() -> None:
     low = space.low
     high = space.high
     assert low is not None and high is not None
-    assert np.allclose(low, [0.15, -0.45, 0.0, -np.pi / 2, -2.2, 0.0])
-    assert np.allclose(high, [0.75, 0.45, 0.6, np.pi / 2, 2.2, 1.0])
+    # The yaw ceiling is the POUR ROLL, not a quarter turn: run11 (2026-12-01) found the
+    # loaded pitch walled at -0.45 rad, leaving the roll as the only dim that lays the cup
+    # over, and the pour itself asks for 1.5 rad. 1.75 keeps this bound looser than the
+    # governor's 1.65 (grasp_fsm.YAW_LIMIT) so a yaw the governor accepts is never
+    # silently truncated here.
+    yaw_hi = np.pi / 2 + 0.18
+    assert np.allclose(low, [0.15, -0.45, 0.0, -yaw_hi, -2.2, 0.0])
+    assert np.allclose(high, [0.75, 0.45, 0.6, yaw_hi, 2.2, 1.0])
     # One shape-matching reference field for the move_to tool plus the raw
     # finger pair; no eef_quat (a second (4,) field would be ambiguous) and no
     # privileged cube positions (a vision policy must not see ground truth).

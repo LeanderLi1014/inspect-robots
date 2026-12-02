@@ -38,7 +38,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -91,6 +91,14 @@ GRIP_OPEN_FRACTION = 0.5  # the embodiment closes at <= 0.5 and opens above it
 #: get to 0.035. Both gates are therefore per-task tunables; the defaults are the
 #: heights the cube task has always closed and released at.
 RELEASE_MAX_Z = 0.035  # the jaws may only open with the cube back down on the table
+#: How far the wrist may still be ROLLED from the posture the object was grasped in
+#: when the jaws open. Height alone does not describe "the base is down": run13
+#: (2026-12-02) descended to z=0.090 and opened with 0.66 rad of residual roll, so
+#: the cup was still ~33 deg over and came down on its RIM - it rolled 74 mm across
+#: the table and finished on its side, after a pour that put 7 of 13 parcels in the
+#: bowl. 0.25 rad is ~14 deg, inside the ~22 deg this 50 mm x 125 mm cup needs to
+#: topple, so a release taken here still settles onto its base.
+RELEASE_MAX_TILT = 0.25
 CLOSE_MAX_Z = 0.030  # a close is only allowed at grasp height (else the pads shove)
 #: ... unless the descent has already STALLED: demanding a commanded z under
 #: CLOSE_MAX_Z anyway only taught agents to order z=0.0 - which the solver answers by
@@ -106,9 +114,14 @@ HORIZONTAL_PITCH = 1.0  # |pitch| above this: the wrist works sideways, not top-
 FOOTPRINT_PAD_MARGIN = 0.020  # pad sweep added to the vessel's half width
 DESCEND_DZ = 1e-3  # a path segment below -this dz counts as descending
 MAX_RAISE_PER_MOVE = 0.045  # staged raise while the cube is held (~4 cm per move)
-#: Yaw the governor accepts. A square is mod-90 symmetric, so 0.79 rad already covers
-#: every useful cube approach, and the arm's own yaw bound is a quarter turn, which a
-#: round grasp needs to get out of the way of a handle or an asymmetric body.
+#: Yaw the governor accepts. This is a POLICY number, not a joint stop: the wrist it
+#: is checked against (j7) has +-2.897 rad of travel, and the quarter turn it used to
+#: be was the reach a SQUARE grasp needs, since a square is mod-90 symmetric.
+#: A round body has no yaw preference, so the bound only has to stay inside the joint.
+#: It was raised from pi/2 to 1.65 on 2026-12-01 because the pour is a ROLL on this
+#: dim: with the loaded pitch walled at -0.45 rad, the roll is the only way to lay the
+#: cup over, and at 1.5 rad the window ended 0.07 rad from a stop that a 0.25 rad
+#: step cannot approach. 1.65 rad is ~94 deg of roll: past level, still short of j7.
 #: Which line the jaws END UP on is a separate question, and the prompt used to get it
 #: backwards: the finger prisms travel along the HAND's own y (pxr on the stock
 #: panda_instanceable.usd: finger_joint1's axis resolves to hand +y, joint2's to -y),
@@ -117,7 +130,7 @@ MAX_RAISE_PER_MOVE = 0.045  # staged raise while the cube is held (~4 cm per mov
 #: quarter circle puts the jaw line IN the tilt plane, where one pad is levered up the
 #: barrel and the other down (a grip taken there also inherits the depth readout's
 #: ~15 mm error ALONG the jaw line, which the barrel's 15 mm of clearance cannot pay).
-YAW_LIMIT = math.pi / 2  # the embodiment's own yaw bound
+YAW_LIMIT = 1.65  # policy bound on the roll, inside j7's +-2.897
 YAW_MOVE_TOLERANCE = 0.05  # readback lag makes a re-issued yaw differ slightly
 TILT_MIN_Z = 0.20  # a held object may only tilt this high: the rim sweeps down as it pours
 TILT_MOVE_TOLERANCE = 0.05  # same readback-lag grace as yaw
@@ -149,6 +162,40 @@ FINGER_CLEAR = 0.036  # at/above this the pads are clear of the cube
 # as "between the pads", and how far it may sag/drift before that is a slip.
 JAW_WINDOW = 0.030
 GRIP_WINDOW = 0.060
+#: How much wider than the measured body the pad gap may be and still be a GRIP.
+#: This is the gate that run14 (2026-12-02) needed and did not have. The latch
+#: called a 59.2 mm gap on a 50 mm cup "held" - 4.6 mm of air on each side, the pads
+#: still a step and a half short of the wall, one step after the close - because
+#: ``_pads_on_something`` only asks "is the gap somewhere between shut and open",
+#: which is true for the whole of the closing sweep. The model read HELD, lifted,
+#: the pads reached the cup WHILE RISING, cammed it over toward +y and spilled 28 of
+#: 34 parcels. A real body grip reads 43-49 mm on a 50 mm cup (narrower than the
+#: body, never wider), so anything a few millimetres WIDE is the pads travelling or
+#: resting on the object's top edge, and it must not arm. The tolerance scales with
+#: the object because the RGB-D span carries a couple of millimetres of its own
+#: error: 12 % of a 50 mm cup is 6 mm, still half of run14's 9.2 mm of air.
+GRIP_SLACK_MM = 4.0
+GRIP_SLACK_FRAC = 0.12
+#: The softer hint the sensor line has always used: past this the pads are on the
+#: object's edges/corners rather than its faces. It only colours the report - the
+#: gate above decides whether anything is held.
+CONTACT_SLACK_MM = 1.5
+#: Arming needs a gap that has STOPPED, not one that happens to be the right size.
+#: run15's close read 42.6 mm against a 50 mm cup and armed on it, then the pads went
+#: on to 35.6, 13.5 and 6.5 mm over the next two moves while the wrist climbed: the cup
+#: had been caught on a CHORD, not across its diameter (pads 13 mm arm-side of its axis,
+#: and the chord there is 2*sqrt(25^2-13^2) = 42.3 mm - the reading to 0.3 mm), so the
+#: closing pads squeezed it out. Every value on the way in passes through "looks like a
+#: body grip", so the single number can never tell a seated grip from one still
+#: travelling; the stillness can.
+#:
+#: Stillness is judged over a WINDOW, not per step. On its way in run15's fingers covered
+#: 0.62 mm per step, and a per-step tolerance wide enough to ignore sensor noise would
+#: have called each of those steps "still". A seated grip spans under 0.2 mm across four
+#: observations; a sliding one spans 1.8 mm or more.
+LATCH_STILL_WINDOW = 4
+LATCH_STILL_TOL_MM = 0.6
+LATCH_STILL_STEPS = 2
 SLIP_SAG = 0.012
 SLIP_DRIFT = 0.012
 #: A slip is MOTION inside the grip, not a displacement from where the object was
@@ -185,12 +232,21 @@ class GraspState:
     grip_dxy: tuple[float, float] | None = None
     #: wrist pitch at latch arming, used to undo rigid-body rotation.
     grip_pitch: float = 0.0
+    #: wrist roll at the grasp, i.e. the only "cup is upright" this rig has: the
+    #: loaded side grasp reads yaw ~0.1 with the cup vertical, so zero is not
+    #: vertical and the release gate has to compare against where it was taken.
+    grip_yaw: float | None = None
     #: (lateral, down) the held object last came to rest at, on a still grip.
     slip_ref: tuple[float, float] | None = None
     #: (lateral, down) at the previous observation, for "is it still moving".
     slip_prev: tuple[float, float] | None = None
     #: Consecutive observations the object has not moved in the grip.
     slip_still: int = 0
+    #: Pad gap at the previous observation, and the last few gaps - a close that is
+    #: still travelling never arms the latch.
+    gap_prev: float | None = None
+    gap_hist: list[float] = field(default_factory=list)
+    gap_still: int = 0
     blocked_opens: int = 0
 
 
@@ -252,6 +308,11 @@ class GraspGovernor:
         self._state = GraspState()
         self._cube: tuple[float, float, float, float] | None = None
         self._cube_width_mm: float | None = None
+        #: Whether the width above is a MEASUREMENT. ``sync`` seeds a coarse guess
+        #: (``2000 * root z``, a cube resting on its face) that is meaningless for a
+        #: vessel standing on its base - it reads 4.6 mm for this task's cup - so the
+        #: gap gate may only ever be trusted with a real span.
+        self._width_measured = False
         self._last_said: str | None = None
         self._protected: list[tuple[float, float, float]] = []
 
@@ -284,6 +345,7 @@ class GraspGovernor:
         self._state = GraspState()
         self._cube = None
         self._cube_width_mm = None
+        self._width_measured = False
         self._last_said = None
 
     @property
@@ -338,6 +400,7 @@ class GraspGovernor:
         """
         if 5.0 <= width_mm <= 100.0:
             self._cube_width_mm = width_mm
+            self._width_measured = True
 
     def set_jaw_window(self, jaw_window: float) -> None:
         """Retune how far the held object may sit off the jaw centre.
@@ -361,6 +424,30 @@ class GraspGovernor:
         """True when the fingers stopped short of both extremes."""
         low, high = self._finger_abs()
         return high > self._finger_empty and low < FINGER_CLEAR
+
+    def body_slack_mm(self) -> float:
+        """How much wider than the measured body a gap may be and still be a grip."""
+        width = self._cube_width_mm
+        if width is None:
+            return GRIP_SLACK_MM
+        return max(GRIP_SLACK_MM, GRIP_SLACK_FRAC * float(width))
+
+    def gap_is_a_body_grip(self) -> bool:
+        """True when the pad gap could be this object's body between the pads.
+
+        With no MEASURED span there is nothing to compare against, so the fingers
+        are the only judge - which is exactly the old behaviour, and the reason this
+        check is an addition rather than a replacement.
+        """
+        if not self._width_measured or self._cube_width_mm is None:
+            return True
+        return self.gap_mm() <= self._cube_width_mm + self.body_slack_mm()
+
+    def jaw_air_mm(self) -> float | None:
+        """How much wider the gap is than the measured body, or ``None`` if unmeasured."""
+        if not self._width_measured or self._cube_width_mm is None:
+            return None
+        return self.gap_mm() - float(self._cube_width_mm)
 
     def _cube_in_jaw(self) -> bool:
         """True when the cube is between the pads (privileged tactile read)."""
@@ -392,10 +479,74 @@ class GraspGovernor:
             dz -= expected_z
         return math.hypot(dx, dy), -dz
 
+    def release_drift(self) -> float | None:
+        """Residual roll from the grasp posture, or ``None`` if no grasp was seen.
+
+        This is the only measurement that answers "would letting go here put the
+        BASE down": on this rig the cup is vertical at yaw ~0.1, not at yaw 0, so
+        the reference has to be the posture the object was actually taken in.
+        """
+        state = self._state
+        if state.grip_yaw is None:
+            return None
+        return float(state.yaw) - float(state.grip_yaw)
+
+    def gap_is_seated(self) -> bool:
+        """True when the pad gap has held still long enough to be resting on a body.
+
+        The complement of ``gap_is_a_body_grip``: that one asks whether the NUMBER could
+        be this object's body, this one asks whether the pads have stopped moving. A
+        close that is still travelling reads every width between fully open and shut, so
+        run15 armed at 42.6 mm while the fingers were on their way to 6.5 mm.
+        """
+        return self._state.gap_still >= LATCH_STILL_STEPS
+
+    def _track_gap(self) -> None:
+        """Record the pad gap and whether it has stopped moving over the window."""
+        state = self._state
+        gap = self.gap_mm()
+        if state.gap_prev is not None:
+            state.gap_hist.append(gap)
+            del state.gap_hist[:-LATCH_STILL_WINDOW]
+            if (
+                len(state.gap_hist) >= LATCH_STILL_WINDOW
+                and max(state.gap_hist) - min(state.gap_hist) <= LATCH_STILL_TOL_MM
+            ):
+                state.gap_still += 1
+            else:
+                state.gap_still = 0
+        state.gap_prev = gap
+
+    def gap_is_moving(self) -> bool:
+        """True when the last observation changed the gap by more than the noise floor."""
+        history = self._state.gap_hist
+        if len(history) < 2:
+            return False
+        return abs(history[-1] - history[-2]) > LATCH_STILL_TOL_MM
+
     def _update_hold(self) -> None:
         """Arm/release the latch and track slip while it is armed."""
         state = self._state
+        self._track_gap()
         on_object = self._pads_on_something() and self._cube_in_jaw()
+        # Arming is a claim that the BODY is between the pads. Two things have to be
+        # true, and run14 and run15 each failed one of them:
+        #   * the gap must be no wider than the measured body - otherwise the pads are
+        #     on their way in, or perched on the top edge (run14: 59.2 mm on a 50 mm
+        #     cup, one step after the close, read as HELD and lifted);
+        #   * the gap must have STOPPED - otherwise the pads are still travelling and
+        #     merely passing through a plausible width (run15: 42.6 -> 35.6 -> 13.5 mm,
+        #     a chord grip squeezed out as they went).
+        # Checked only on the way IN: once a grip is real, a late or noisy width
+        # measurement must never be able to disarm it mid-air - that is how a held cup
+        # turns into a "dropped" one and the whole latch chain (release gate, set-down
+        # gate) falls over.
+        if (
+            on_object
+            and not state.holding
+            and not (self.gap_is_a_body_grip() and self.gap_is_seated())
+        ):
+            on_object = False
         if on_object:
             if not state.holding:
                 state.holding = True
@@ -403,6 +554,13 @@ class GraspGovernor:
                 state.grip_dz = None if cube is None else cube[2] - state.z
                 state.grip_dxy = None if cube is None else (cube[0] - state.x, cube[1] - state.y)
                 state.grip_pitch = state.pitch
+                # Anchor the roll only at the grasp, or at a genuine re-grasp near
+                # the close height. The latch also re-arms HIGH UP whenever
+                # perception blinks the object out of the pads (run13 did it at
+                # z=0.213, mid-pour): re-anchoring there would call a laid-over cup
+                # upright and let the tilted release straight back in.
+                if state.grip_yaw is None or state.z <= self._close_max_z + 0.02:
+                    state.grip_yaw = state.yaw
                 state.slip_ref = None
                 state.slip_prev = None
                 state.slip_still = 0
@@ -524,9 +682,10 @@ class GraspGovernor:
         if abs(yaw_end) > YAW_LIMIT + 1e-6:
             wrapped = _wrap_yaw(yaw_end)
             return (
-                f"yaw {yaw_end:+.3f} rad is outside [{-YAW_LIMIT:.2f}, {YAW_LIMIT:.2f}]; a "
-                f"square is mod-90 symmetric, so use the equivalent {wrapped:+.3f} rad instead "
-                "(a round grasp never needs more than a quarter turn either)"
+                f"yaw {yaw_end:+.3f} rad is outside [{-YAW_LIMIT:.2f}, {YAW_LIMIT:.2f}]; "
+                f"this is the roll's own stop, not a joint limit. A square is mod-90 "
+                f"symmetric - use the equivalent {wrapped:+.3f} rad; a round body has no "
+                "yaw preference, so roll the other way instead of pushing past the stop"
             )
         if abs(yaw_end - yaw_start) > YAW_MOVE_TOLERANCE:
             if state.holding:
@@ -599,7 +758,6 @@ class GraspGovernor:
             and self._cube is not None
             and abs(state.pitch) > HORIZONTAL_PITCH
             and abs(pitch_end) > HORIZONTAL_PITCH
-            and float(grip_path.min()) > GRIP_OPEN_FRACTION
         ):
             # Open horizontal pads lowered onto an upright vessel strike its rim
             # and lever it over: the 2026-11-25 pour lost its cup at step 654 to
@@ -613,31 +771,41 @@ class GraspGovernor:
             # to keep itself inside the rule this gate enforces).
             radius = (self._cube_width_mm or 0.0) / 2000.0 + FOOTPRINT_PAD_MARGIN
             cx, cy = float(self._cube[0]), float(self._cube[1])
-            over = [
-                i
-                for i in np.flatnonzero(np.diff(z_path) < -DESCEND_DZ)
-                if math.hypot(float(path[i, _X]) - cx, float(path[i, _Y]) - cy) < radius
-            ]
-            if over:
-                i = int(over[0])
-                dx = float(path[i, _X]) - cx
-                dy = float(path[i, _Y]) - cy
-                return (
-                    f"the jaws are open and the wrist is horizontal (pitch {state.pitch:.2f}), "
-                    f"and this path lowers them at x={float(path[i, _X]):.3f}, "
-                    f"y={float(path[i, _Y]):.3f}, {math.hypot(dx, dy):.3f} m from the vessel at "
-                    f"x={cx:.3f}, y={cy:.3f} - inside its footprint. Open horizontal pads "
-                    "descending onto an upright vessel strike its rim and lever it over. Grip it "
-                    "by moving in HORIZONTALLY at grip height: call servo_grasp, or drop beside "
-                    "the vessel first and travel in at constant z"
-                )
+            open_along = float(grip_path.min()) > GRIP_OPEN_FRACTION
+            if open_along:
+                over = [
+                    i
+                    for i in np.flatnonzero(np.diff(z_path) < -DESCEND_DZ)
+                    if math.hypot(float(path[i, _X]) - cx, float(path[i, _Y]) - cy) < radius
+                ]
+                if over:
+                    i = int(over[0])
+                    dx = float(path[i, _X]) - cx
+                    dy = float(path[i, _Y]) - cy
+                    return (
+                        f"the jaws are open and the wrist is horizontal "
+                        f"(pitch {state.pitch:.2f}), and this path lowers them at "
+                        f"x={float(path[i, _X]):.3f}, y={float(path[i, _Y]):.3f}, "
+                        f"{math.hypot(dx, dy):.3f} m from the vessel at x={cx:.3f}, y={cy:.3f} "
+                        "- inside its footprint. Open horizontal pads descending onto an "
+                        "upright vessel strike its rim and lever it over. Grip it by moving in "
+                        "HORIZONTALLY at grip height: call servo_grasp, or drop beside the "
+                        "vessel first and travel in at constant z"
+                    )
             # The mirror image of that offence, and the one that actually ended the
             # 2026-11-26 run: pads that are already INSIDE the footprint at grip
-            # height, open, are straddling the vessel's body. Raising them from
-            # there drags the inner faces up the wall and tips it over (video
-            # t=34 s, step ~1020: a plain z raise from z=0.081 to 0.25 with yaw
-            # 0.73 left the cup on its side, mouth along +y). Leaving the
-            # footprint is a horizontal move; only then may the hand rise.
+            # height are straddling the vessel's body. Raising them from there drags
+            # the inner faces up the wall and tips it over (video t=34 s, step ~1020:
+            # a plain z raise from z=0.081 to 0.25 with yaw 0.73 left the cup on its
+            # side, mouth along +y). Leaving the footprint is a horizontal move; only
+            # then may the hand rise.
+            #
+            # It applies to a SHUT hand too, and that is what run14 (2026-12-02) did:
+            # one step after the close the gap was still 59.2 mm on a 50 mm cup, the
+            # sensor read "HELD" (the latch only asked "not empty"), and a 4 cm raise
+            # from z=0.071 dragged the closing pads up the wall - the cup went over,
+            # 28 of 34 parcels hit the table and the jaws finished on air. Open or
+            # shut, a hand that has not taken the body must not climb through it.
             rise = [
                 i
                 for i in np.flatnonzero(np.diff(z_path) > DESCEND_DZ)
@@ -647,14 +815,38 @@ class GraspGovernor:
                 i = int(rise[0])
                 dx = float(path[i, _X]) - cx
                 dy = float(path[i, _Y]) - cy
+                where = (
+                    f"x={float(path[i, _X]):.3f}, y={float(path[i, _Y]):.3f}, "
+                    f"{math.hypot(dx, dy):.3f} m from the vessel at x={cx:.3f}, y={cy:.3f}"
+                )
+                if not open_along:
+                    air = self.jaw_air_mm()
+                    gap = self.gap_mm()
+                    width = (
+                        "object"
+                        if self._cube_width_mm is None
+                        else f"{self._cube_width_mm:.1f} mm object"
+                    )
+                    air_note = (
+                        f" ({air:.1f} mm of air per side of the body)" if air is not None else ""
+                    )
+                    return (
+                        f"the jaws are shut at a {gap:.1f} mm gap against the {width} and this "
+                        f"path RAISES them at {where}, inside the vessel's footprint - but "
+                        f"nothing is between the pads yet{air_note}. A close is not a grip: the "
+                        "pads need a beat to seat, and lifting before they do draws them up the "
+                        "wall and tips the object over (run14 lost its cup exactly this way, one "
+                        "step after the close). Hold this pose and re-read the sensor: lift once "
+                        "it says HELD. If the gap settles wide, open, come in ~5 mm deeper or "
+                        "~2 cm lower, and close again - or open and travel out HORIZONTALLY "
+                        "before raising"
+                    )
                 return (
                     f"the jaws are open and the wrist is horizontal (pitch {state.pitch:.2f}), "
-                    f"and this path RAISES them at x={float(path[i, _X]):.3f}, "
-                    f"y={float(path[i, _Y]):.3f}, {math.hypot(dx, dy):.3f} m from the vessel at "
-                    f"x={cx:.3f}, y={cy:.3f} - inside its footprint. Open pads standing beside "
-                    "its body scrape the rim on the way up and tip it over. Travel out "
-                    "HORIZONTALLY at constant z until the pads are clear, then raise - or close "
-                    "on the body at grip height and lift once it is held"
+                    f"and this path RAISES them at {where} - inside its footprint. Open pads "
+                    "standing beside its body scrape the rim on the way up and tip it over. "
+                    "Travel out HORIZONTALLY at constant z until the pads are clear, then raise "
+                    "- or close on the body at grip height and lift once it is held"
                 )
         for cx, cy, radius in self._protected:
             low = [
@@ -704,6 +896,18 @@ class GraspGovernor:
                 f"{float(z_path.max()):.3f} and would drop it. Lower to z <= {self._release_max_z} "
                 "in its own move first, then open"
             )
+        drift = self.release_drift()
+        if opening and state.holding and drift is not None and abs(drift) > RELEASE_MAX_TILT:
+            state.blocked_opens += 1
+            return (
+                f"the cup is still rolled {drift:+.2f} rad from the posture it was grasped "
+                f"in (yaw {state.yaw:+.2f}, grasped at {state.grip_yaw:+.2f}), so opening "
+                "here lays it down on its rim and it ends on its side - run13 lost the cup "
+                "exactly this way. Roll back toward the grasp yaw in <= "
+                f"{HELD_YAW_STEP:.2f} rad steps at this height and open within "
+                f"{RELEASE_MAX_TILT:.2f} rad of it. Aim ~0.1 rad UNDER the number you want: "
+                "at this pitch every roll lands above its ask"
+            )
         if state.slipping and z_end > state.z + 0.005:
             return (
                 "the grasp sensor reports the object MOVING in the grip: raising now "
@@ -752,7 +956,9 @@ class GraspGovernor:
         state = self._state
         if data.size < 5 or not state.holding or data[_grip_col(data.size)] <= GRIP_OPEN_FRACTION:
             return action, []
-        if state.z <= self._release_max_z:
+        drift = self.release_drift()
+        tilted = drift is not None and abs(drift) > RELEASE_MAX_TILT
+        if state.z <= self._release_max_z and not tilted:
             # A deliberate release with the cube back down: allowed, latch off.
             state.holding = False
             state.slipping = False
@@ -761,10 +967,17 @@ class GraspGovernor:
         blocked = data.copy()
         blocked[_grip_col(data.size)] = 0.0
         state.blocked_opens += 1
-        note = (
-            f"GRIPPER LATCH: OPEN refused at z={state.z:.3f} while the cube is held - the "
-            f"jaws stayed closed. Lower to z <= {self._release_max_z} to release it"
-        )
+        if tilted:
+            note = (
+                f"GRIPPER LATCH: OPEN refused - the cup is still rolled {drift:+.2f} rad from "
+                "its grasp posture, so it would land on its rim. Roll back toward the grasp "
+                f"yaw (within {RELEASE_MAX_TILT:.2f} rad) at z={state.z:.3f}, then open"
+            )
+        else:
+            note = (
+                f"GRIPPER LATCH: OPEN refused at z={state.z:.3f} while the cube is held - the "
+                f"jaws stayed closed. Lower to z <= {self._release_max_z} to release it"
+            )
         self._say(note)
         return replace(action, data=blocked.astype(np.float32)), [note]
 
@@ -782,11 +995,41 @@ class GraspGovernor:
                     f"grasp sensor: NOTHING HELD (jaws shut on nothing, gap {gap:.1f} mm) - "
                     "no cube between the pads; open and reposition"
                 ]
+            air = self.jaw_air_mm()
+            slack = self.body_slack_mm()
+            if air is not None and air > slack:
+                # The one state run14 needed to see. It is not "nothing held" and it
+                # is emphatically not "held": the pads are on their way in (or perched
+                # on the rim), and lifting from here drags them up the wall.
+                return [
+                    f"grasp sensor: SEATING - gap {gap:.1f} mm against a "
+                    f"{self._cube_width_mm:.1f} mm body is {air:.1f} mm of air, so the pads are "
+                    "still closing or sitting on its top edge; NOTHING is grasped yet. Hold "
+                    "this pose and re-read (the close needs a beat to seat): a body grip reads "
+                    f"{self._cube_width_mm - 7:.0f}-{self._cube_width_mm:.0f} mm. Do NOT lift - "
+                    "raising now drags the pads up the wall and tips the object over. If the "
+                    "gap settles this wide, open, come in 5 mm deeper or 2 cm lower, close again"
+                ]
+            if self.gap_is_moving():
+                # The state between "close sent" and "close seated", and the one that cost
+                # run15 the cup: 42.6 mm looked like a 50 mm body between the pads, but the
+                # pads were still travelling and the number was a chord. Nothing is
+                # between them that can be lifted yet.
+                return [
+                    f"grasp sensor: CLOSING - the gap is still travelling "
+                    f"({state.gap_prev:.1f} -> {gap:.1f} mm in one read), so the pads have "
+                    "not stopped on the body. NOTHING is grasped yet: hold this pose and "
+                    "re-read for a few steps, and do NOT lift - a raise from here drags "
+                    "the pads up the wall and squeezes the object out sideways. If the gap "
+                    "settles NARROWER than the body, the pads were never across its "
+                    "diameter (they closed on a chord): open, back off arm-side, and come "
+                    "in again aimed at its centre, not at where the hand happened to stop"
+                ]
             return [f"grasp sensor: NOTHING HELD (finger gap {gap:.1f} mm)"]
         contact = ""
         if self._cube_width_mm is not None:
             excess = gap - self._cube_width_mm
-            if excess > 1.5:
+            if excess > CONTACT_SLACK_MM:
                 contact = (
                     f" - {excess:.1f} mm wider than the cube, so the pads are on edges/corners"
                 )

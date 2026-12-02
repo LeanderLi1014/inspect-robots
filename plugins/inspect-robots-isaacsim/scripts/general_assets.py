@@ -8,8 +8,9 @@ sized to what the gripper can actually close:
 - ``make_cup``  : an open-top cylinder sized to the gripper, not to the eye: a
   50 mm barrel (the 80 mm pad span minus the lateral error the arm cannot avoid)
   on a foot ring, 125 mm tall so the pads meet the barrel and not the mouth.
-- ``make_bowl`` : a shallow open vessel that catches the pour (rigid, heavy
-  enough to sit still while water lands in it).
+- ``make_bowl`` : a funnel-shaped bowl that catches the pour and KEEPS it (rigid,
+  heavy enough to sit still while water lands in it, and its inner surface only
+  ever descends toward the axis - see the function).
 - ``make_ball`` : one small sphere; the runner spawns N copies as "water".
 
 Visuals are smooth lathed triangle meshes (a profile polyline revolved in
@@ -25,12 +26,13 @@ Run standalone to (re)generate the bundled set:
 
 from __future__ import annotations
 
+import itertools
 import math
 import os
 import shutil
 from pathlib import Path
 
-from pxr import Gf, Usd, UsdGeom, UsdPhysics, UsdShade
+from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
 
 OUT_DIR = Path(__file__).resolve().parent / "generated_assets"
 
@@ -111,11 +113,34 @@ def _add_box_collider(
     UsdPhysics.CollisionAPI.Apply(cube.GetPrim())
 
 
-def _rigid_body(root: Usd.Prim, mass: float) -> None:
-    """Mark the root dynamic with a sane demo mass (grams-scale objects)."""
+def _rigid_body(
+    root: Usd.Prim,
+    mass: float,
+    *,
+    linear_damping: float | None = None,
+    angular_damping: float | None = None,
+) -> None:
+    """Mark the root dynamic with a sane demo mass (grams-scale objects).
+
+    ``angular_damping`` is the only rolling resistance USD Physics offers: PhysX
+    has no rolling-friction coefficient on a material, and a 5 mm sphere with no
+    angular damping rolls until something solid stops it. The water parcels set
+    both (see ``make_ball``); the cup and the bowl leave them alone, because a
+    damped vessel would lag its servo setpoint.
+    """
     UsdPhysics.RigidBodyAPI.Apply(root)
     mass_api = UsdPhysics.MassAPI.Apply(root)
     mass_api.CreateMassAttr().Set(mass)
+    # ``physics:linearDamping`` / ``physics:angularDamping`` are part of USD
+    # Physics' rigid-body schema, but this pxr build ships no accessor for them
+    # (``UsdPhysics.RigidBodyAPI`` has no ``Create*DampingAttr``), so they are
+    # authored by name. PhysX reads them off the prim either way.
+    for name, value in (
+        ("physics:linearDamping", linear_damping),
+        ("physics:angularDamping", angular_damping),
+    ):
+        if value is not None:
+            root.CreateAttribute(name, Sdf.ValueTypeNames.Float).Set(float(value))
 
 
 def _static_collider(root: Usd.Prim) -> None:
@@ -134,9 +159,15 @@ def _define_material(
     the pour a friction problem rather than an angle problem: parcels sliding on
     a bare 0.5 wall need the axis ``atan(0.5)`` = 28 deg past horizontal (a
     readback past 2.03 rad), and every degree of that extra tilt levers the cup
-    further out of the jaws. Keep the surfaces the water touches near 0.02 and
-    the parcels begin to OOZE a few degrees past horizontal, slowly enough to
-    land under the mouth instead of jetting past the bowl.
+    further out of the jaws. Keep the INSIDE of the cup near 0.02 and the parcels
+    begin to OOZE a few degrees past horizontal, slowly enough to land under the
+    mouth instead of jetting past the bowl.
+
+    The two sides are not the same fact and must not be made the same number: the
+    cup's liner is 0.02 so the water leaves, the bowl is 0.8 so it stays, and the
+    parcel is 0.35 because of what it averages against the TABLE - see
+    ``make_ball``. Raising the parcel to the bowl's 0.8 would put 0.4 on the
+    cup's inner wall and turn the pour back into an angle problem.
     """
     mat = UsdShade.Material.Define(stage, path)
     pmat = UsdPhysics.MaterialAPI.Apply(mat.GetPrim())
@@ -193,19 +224,55 @@ def _profile_cup(
     return profile
 
 
-def _profile_bowl(
-    r_out: float, depth: float, wall: float, floor: float, foot: float
+def _bowl_curve(
+    r_floor: float, r_rim: float, z_floor: float, z_rim: float, bands: int
 ) -> list[tuple[float, float]]:
-    """Bowl cross-section: wider than deep, straight tapered-enough walls for the demo."""
-    r_in = r_out - wall
+    """The bowl's cavity as ``(r, z)`` points, bottom -> rim.
+
+    ``r(t) = r_floor + (r_rim - r_floor) * sin(pi*t/2)`` with ``t`` linear in z:
+    steepest at the floor, vertical at the rim. That is what makes a bowl a
+    receiver and a walled plate not one - a parcel landing anywhere on this
+    surface has exactly one direction downhill, and it is toward the axis.
+    """
     return [
-        (0.0, foot),
-        (r_out, foot),
-        (r_out, foot + depth),  # outer rim
-        (r_in, foot + depth),  # rim top
-        (r_in, foot + floor),  # inner wall down to the inner floor
-        (0.0, foot + floor),
+        (
+            r_floor + (r_rim - r_floor) * math.sin(0.5 * math.pi * i / bands),
+            z_floor + (z_rim - z_floor) * i / bands,
+        )
+        for i in range(bands + 1)
     ]
+
+
+def _profile_bowl(
+    r_out: float,
+    depth: float,
+    wall: float,
+    r_base: float,
+    floor: float,
+    rim_drop: float,
+    bands: int,
+) -> tuple[list[tuple[float, float]], list[tuple[float, float]]]:
+    """Bowl cross-section: outside-bottom -> up the outside -> lip -> down the inside.
+
+    Returns BOTH the lathe profile and the cavity polyline, and the two are built
+    from the same numbers on purpose: the visual surface and the collision surface
+    of this bowl are one fact, so they cannot drift apart. The outside is the same
+    funnel curve offset by ``wall``, flaring from ``r_base`` to ``r_out``, and the
+    lip between them is a short ramp that slopes INWARD (``rim_drop``) - a parcel
+    that lands on it rolls into the cavity, while a flat annular rim is a 4 mm
+    balance beam over a 150 mm drop.
+    """
+    r_rim_in = r_out - wall
+    z_rim_in = depth - rim_drop
+    cavity = _bowl_curve(r_base - wall, r_rim_in, floor, z_rim_in, bands)
+    outside = [
+        (r_base + (r_out - r_base) * math.sin(0.5 * math.pi * i / bands), depth * i / bands)
+        for i in range(bands + 1)
+    ]
+    # (0, 0) closes the base disc; the last cavity point is reached by the lip
+    # ramp, and (0, floor) closes the cavity floor.
+    profile = [(0.0, 0.0), *outside, *reversed(cavity), (0.0, floor)]
+    return profile, cavity
 
 
 def _collider_ring(
@@ -266,6 +333,75 @@ def _collider_ring(
             _bind(stage.GetPrimAtPath(f"{parent}/{prefix}_floor"), material)
 
 
+def _collider_shell(
+    stage: Usd.Stage,
+    parent: str,
+    inner: list[tuple[float, float]],
+    thickness: float,
+    prefix: str,
+    *,
+    n_facets: int = 24,
+    material: UsdShade.Material | None = None,
+    trim: float = 0.0,
+    floor_side: float | None = None,
+    floor_center_z: float = 0.0,
+    floor_thickness: float = 0.010,
+) -> None:
+    """One band of wall plates per segment of a lathe profile, plus a floor slab.
+
+    ``inner`` is the surface the parcels touch, bottom -> top, as ``(r, z)``
+    points. Every segment gets its own ring of boxes, leaned by that segment's own
+    lean and pushed half a thickness out along its normal, so the INNER faces lie
+    exactly on the polyline through ``inner``. One segment is a cone (the cup's
+    bore), several make a curve (the bowl's funnel) - the parcels see the shape
+    either way, which is the whole reason this exists instead of a vertical ring.
+
+    ``trim`` shortens each plate; the cup passes 2 mm so its liner does not
+    overshoot the rim. Adjacent bands share their profile point, so leave it at 0
+    for a multi-band shell: a shortened plate would leave a notch at every seam,
+    and a notch is exactly where a 5 mm parcel parks itself for good.
+    """
+    for band, ((r0, z0), (r1, z1)) in enumerate(itertools.pairwise(inner)):
+        dz = z1 - z0
+        dr = r1 - r0
+        alpha = math.atan2(dr, dz)
+        t_len = math.hypot(dz, dr) - trim
+        r_mid = 0.5 * (r0 + r1)
+        z_mid = 0.5 * (z0 + z1)
+        # Plate centre = the segment's midpoint plus half a thickness along its
+        # OUTWARD normal (cos a, -sin a). Offsetting radially by t/(2 cos a)
+        # instead - what this did while only the cup's single cone used it - puts
+        # the inner face on the same plane but slides the band t*tan(a)/2 ALONG
+        # the profile, which walks a steep band past its own segment: 1 mm on the
+        # cup's 34 deg liner, 6 mm of phantom lip on the bowl's 58 deg flare, and
+        # a notch at every seam of a multi-band shell.
+        r_c = r_mid + 0.5 * thickness * math.cos(alpha)
+        z_c = z_mid - 0.5 * thickness * math.sin(alpha)
+        for k in range(n_facets):
+            a = 2.0 * math.pi * (k + 0.5) / n_facets
+            _add_box_collider(
+                stage,
+                parent,
+                f"{prefix}_wall_{band}_{k}",
+                (r_c * math.cos(a), r_c * math.sin(a), z_c),
+                (thickness, 2.2 * math.pi * r_mid / n_facets, t_len),
+                yaw=a,
+                tilt=alpha,
+            )
+            if material is not None:
+                _bind(stage.GetPrimAtPath(f"{parent}/{prefix}_wall_{band}_{k}"), material)
+    if floor_side is not None:
+        _add_box_collider(
+            stage,
+            parent,
+            f"{prefix}_floor",
+            (0.0, 0.0, floor_center_z),
+            (floor_side, floor_side, floor_thickness),
+        )
+        if material is not None:
+            _bind(stage.GetPrimAtPath(f"{parent}/{prefix}_floor"), material)
+
+
 def _collider_cone(
     stage: Usd.Stage,
     parent: str,
@@ -293,38 +429,18 @@ def _collider_cone(
     ``tilt > 90 deg - alpha`` - and ``make_cup`` picks alpha against the tilt this
     arm was measured to reach, so the numbers live there rather than here.
     """
-    t_len = math.hypot(z_hi - z_lo, r_hi - r_lo) - 0.002  # trim the rim overshoot
-    alpha = math.atan2(r_hi - r_lo, z_hi - z_lo)
-    r_mid = 0.5 * (r_lo + r_hi)
-    z_mid = 0.5 * (z_lo + z_hi)
-    # Push the plate centres out along the surface normal so the INNER faces sit
-    # on the cone through (r_lo, z_lo) -> (r_hi, z_hi).
-    out = 0.5 * thickness / math.cos(alpha)
-    for k in range(n_facets):
-        a = 2.0 * math.pi * (k + 0.5) / n_facets
-        r_c = r_mid + out
-        _add_box_collider(
-            stage,
-            parent,
-            f"{prefix}_wall_{k}",
-            (r_c * math.cos(a), r_c * math.sin(a), z_mid),
-            (thickness, 2.2 * math.pi * r_mid / n_facets, t_len),
-            yaw=a,
-            tilt=alpha,
-        )
-        if material is not None:
-            _bind(stage.GetPrimAtPath(f"{parent}/{prefix}_wall_{k}"), material)
-    if add_floor:
-        side = 1.35 * r_lo
-        _add_box_collider(
-            stage,
-            parent,
-            f"{prefix}_floor",
-            (0.0, 0.0, z_lo - 0.004),
-            (side, side, 0.010),
-        )
-        if material is not None:
-            _bind(stage.GetPrimAtPath(f"{parent}/{prefix}_floor"), material)
+    _collider_shell(
+        stage,
+        parent,
+        [(r_lo, z_lo), (r_hi, z_hi)],
+        thickness,
+        prefix,
+        n_facets=n_facets,
+        material=material,
+        trim=0.002,  # trim the rim overshoot
+        floor_side=1.35 * r_lo if add_floor else None,
+        floor_center_z=z_lo - 0.004,
+    )
 
 
 def make_cup(
@@ -505,34 +621,87 @@ def make_cup(
 def make_bowl(
     path: Path,
     *,
-    r_out: float = 0.075,
-    depth: float = 0.032,
+    r_out: float = 0.090,
+    depth: float = 0.066,
     wall: float = 0.004,
-    n_theta: int = 48,
+    r_base: float = 0.034,
+    floor: float = 0.009,
+    rim_drop: float = 0.0025,
+    bands: int = 5,
+    n_theta: int = 56,
+    n_facets: int = 24,
     color: Gf.Vec3f = Gf.Vec3f(0.15, 0.45, 0.85),
-    mass: float = 0.35,
+    mass: float = 0.70,
+    friction: float = 0.8,
+    restitution: float = 0.0,
 ) -> None:
-    """Write a wide shallow bowl USD.
+    """Write the receiving bowl as a FUNNEL, not as a walled plate.
 
-    It must be a *dynamic rigid body*, not a static collider: the runner places
-    it in a stock scene slot typed ``RigidObjectCfg``, and IsaacLab then demands
+    It must be a *dynamic rigid body*, not a static collider: the runner places it
+    in a stock scene slot typed ``RigidObjectCfg``, and IsaacLab then demands
     exactly one RigidBodyAPI under that prim ("Expected exactly one RigidBodyAPI
-    prim under '.../Cube_3', found 0"). The mass is ~4x the water parcels' total
-    so the pour does not shove it around.
+    prim under '.../Cube_3', found 0").
 
-    The diameter is 150 mm, not the 120 mm of the first drafts: the parcels
-    leave the mouth with some lateral speed, so the receiver needs margin around
-    the landing spot rather than an exact aim. It still clears the cup: with the
-    mirrored layout (cup x 0.44, bowl x 0.62) this rim starts at 0.545 against
-    the cup's outer wall at 0.465, leaving 80 mm of bare table between them.
+    WHY IT IS NOT THE OLD ONE (run 12, 2026-12-02). The first bowl was a cylinder:
+    150 mm across, a 32 mm VERTICAL wall, a flat 4 mm rim, and a floor collider
+    that hung 9 mm below the visual base, so the body settled with the bowl's base
+    9 mm off the table. Three ways out, and the video shows all three: a parcel
+    arriving low rolled UNDER the rim and was gone; one landing on the 4 mm rim
+    ledge was balanced on it and most fell outward; the ones that made it in
+    bounced off a vertical wall inside a 30 mm well that gives nothing back.
+
+    A funnel has one property a wall does not: its inner surface only ever descends
+    toward the axis (``_bowl_curve``). A parcel landing anywhere on the wall - or
+    on the lip, now a 4 mm ramp sloping INWARD instead of a flat annulus - has one
+    way to go, and depth does the rest: 54.5 mm of cavity is 11 parcel diameters.
+
+    It is 180 mm across (not 150) because the parcels' landing spread scales with
+    the pour height: run 13 put them 87-109 mm off centre, and a 75 mm rim was
+    simply not in that distribution. 90 mm still clears the cup - the rim starts at
+    0.630 against the cup's outer wall at 0.565, 65 mm of bare table between - and
+    the derived search window still fits inside the workspace (0.845 < 0.85).
+
+    The base is the local ORIGIN, no 2 mm foot offset like the cup's, because the
+    floor slab is authored to end exactly on the base plane: the bowl then rests ON
+    the table and nothing can roll beneath it.
+
+    The cavity is authored once and handed to BOTH the lathe and
+    ``_collider_shell``, so the parcels touch the surface the cameras see. The
+    floor slab is sized off the cavity's floor circle - the ``1.35 * r_bot`` rule
+    the cup uses leaves crescent gaps on a floor this wide, and a 5 mm parcel falls
+    straight through them.
+
+    Mass is a 180 mm ceramic bowl's (~0.7 kg): the pour arrives at ~2 m/s and a
+    lighter receiver skates. Friction is deliberately HIGH on this side, the exact
+    mirror of the cup's near-frictionless liner - the cup must let the water out,
+    the bowl must stop it. PhysX averages the two sides, so 0.8 against the
+    parcel's 0.45 is the ~0.6 that ends a slide in a couple of centimetres.
+
+    The cavity's floor circle is 2 * (r_base - wall) = 60 mm, so the floor slab
+    below is 2.2 * 30 = 66 mm: still one continuous plate under everything a
+    parcel can rest on.
     """
     stage = Usd.Stage.CreateNew(str(path))
     root = UsdGeom.Xform.Define(stage, "/bowl").GetPrim()
     stage.SetDefaultPrim(root)
-    pts, tris = _lathe(_profile_bowl(r_out, depth, wall, floor=0.002, foot=0.002), n_theta)
+    profile, cavity = _profile_bowl(r_out, depth, wall, r_base, floor, rim_drop, bands)
+    pts, tris = _lathe(profile, n_theta)
     _add_mesh(stage, "/bowl", "body", pts, tris, color)
-    _collider_ring(
-        stage, "/bowl", r_out - wall / 2.0, wall, 0.002, depth + 0.002, r_out, "hit", n_facets=20
+    mat = _define_material(stage, "/bowl/physmat", friction=friction, restitution=restitution)
+    _collider_shell(
+        stage,
+        "/bowl",
+        # The lip ramp is part of the shell: without it the collider stops one
+        # ring below the visual rim and a parcel that lands on the lip falls
+        # between the two, i.e. inside the wall.
+        [*cavity, (r_out, depth)],
+        wall,
+        "hit",
+        n_facets=n_facets,
+        material=mat,
+        floor_side=2.2 * cavity[0][0],
+        floor_center_z=0.5 * floor,
+        floor_thickness=floor,
     )
     _rigid_body(root, mass)
     stage.GetRootLayer().Save()
@@ -544,8 +713,10 @@ def make_ball(
     radius: float = 0.0025,
     color: Gf.Vec3f = Gf.Vec3f(0.20, 0.55, 0.95),
     mass: float = 0.0005,
-    friction: float = 0.1,
-    restitution: float = 0.02,
+    friction: float = 0.35,
+    restitution: float = 0.0,
+    linear_damping: float = 0.3,
+    angular_damping: float = 1.2,
 ) -> None:
     """Write one sphere USD used as a water parcel (spawned N times).
 
@@ -563,9 +734,28 @@ def make_ball(
     never pour, which is why four runs of tilt physics looked like a geometry
     problem instead of this one-line authoring bug.
 
-    The collider also carries its own low-friction, low-restitution material
-    (see ``_define_material``): the parcels must ooze out of a tilted cone and
-    land where they drop, not skitter off a bounce.
+    The contact numbers are set so a parcel STOPS WHERE IT LANDS. They were not,
+    and run 13 (2026-12-02) paid for it: friction 0.1 / restitution 0.02 / no
+    damping is a nearly frictionless ball with a 2% bounce, so the 13 parcels left
+    the mouth, landed inside the bowl's footprint, and kept rolling - the final
+    spread spanned 223 x 583 mm and two of them ended 30 cm away. The landing
+    points were fine; the roll after landing was not. Now:
+
+    * ``friction 0.35`` - PhysX averages the two sides, so against the table's 0.5
+      it is ~0.43 and against the bowl's 0.8 ~0.58: enough to bite on first
+      contact. It is deliberately not higher, because the cup's inner liner is
+      0.02 (the water has to leave) and every point of parcel friction costs pour
+      angle: 0.35 already averages 0.19 against that liner, i.e. a 10.7 deg slide
+      threshold on a 36 deg cone wall - still nothing, but 0.45 would be 0.24;
+    * ``restitution 0.0`` - a water parcel does not bounce;
+    * ``angular_damping 1.2`` / ``linear_damping 0.3`` - USD Physics has no rolling
+      friction, and a sphere with clearance under it does not care how much
+      sliding friction it has: it rolls. Damping is what actually ends the roll
+      (the ball's angular speed decays to ~30% in a second). The bowl is still
+      allowed to be sloped - the parcels are meant to roll INTO it - but they no
+      longer cross the table afterwards.
+
+    Note the cup's inner liner stays at friction 0.02: the water has to leave.
     """
     stage = Usd.Stage.CreateNew(str(path))
     root = UsdGeom.Xform.Define(stage, "/water_ball").GetPrim()
@@ -578,7 +768,12 @@ def make_ball(
         geom.GetPrim(),
         _define_material(stage, "/water_ball/physmat", friction=friction, restitution=restitution),
     )
-    _rigid_body(root, mass)
+    _rigid_body(
+        root,
+        mass,
+        linear_damping=linear_damping,
+        angular_damping=angular_damping,
+    )
     stage.GetRootLayer().Save()
 
 

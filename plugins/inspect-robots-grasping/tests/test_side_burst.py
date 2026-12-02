@@ -26,6 +26,7 @@ import pytest
 
 from inspect_robots_grasping.grasp_skill import (
     _SIDE_APPROACH_BACKOFF,
+    _SIDE_CLOSE_SETTLE_STEPS,
     _SIDE_GRIP_TOL,
     _SIDE_MAX_Y_CORRECTION,
     _SIDE_PITCH_TOL,
@@ -521,9 +522,95 @@ def test_the_close_phase_closes_only_when_the_pads_are_on_the_object() -> None:
     result = skill.align_burst(np.zeros((4, 4)), _grip_eef(dy=0.010), phase=SIDE_PHASE_CLOSE)
     assert result.error is None, result.error
     path = _waypoints(result)
-    assert path.shape[0] == 1, "closing is one step, not a move"
-    assert float(path[0, 5]) == 0.0, "the command must close the jaws"
+    assert np.all(path[:, 5] == 0.0), "the command must close the jaws"
     assert result.auto_continue is None, "the grasp is over; nothing may follow it"
+
+
+def test_the_insert_pushes_in_instead_of_closing_on_a_chord() -> None:
+    """run15's x shortfall: 7.8 mm arm-side of the axis is a chord, not a diameter.
+
+    The pads read **42.6 mm** on a 50 mm cup and the latch armed on it, then the gap
+    went 35.6, 13.5 and 6.5 mm over the next two moves while the wrist climbed: the cup
+    had been caught across a chord and the closing pads squeezed it out. The chord at a
+    13 mm offset is ``2*sqrt(25^2-13^2) = 42.3 mm``, and the insert had stopped 7.8 mm
+    short of the axis (with the pads' own thickness making up the rest).
+
+    y is not the same problem and must not be treated as one: the fingers close
+    symmetrically along y and therefore centre the body (a 10.5 mm offset still closed
+    (0.0255, 0.0270) and lifted). x is; nothing centres the object along the approach.
+    So the insert has to be a closed loop - measure, push in, measure again, and only
+    then close.
+    """
+    skill = _skill()
+    _start(skill)
+    skill.align_burst(np.zeros((4, 4)), _hover_eef(), phase=SIDE_PHASE_LOWER)
+    skill.align_burst(np.zeros((4, 4)), _mid_eef(), phase=SIDE_PHASE_DESCEND)
+    skill.align_burst(np.zeros((4, 4)), _beside_eef(), phase=SIDE_PHASE_INSERT)
+    short = _grip_eef(dx=-0.0078)
+    result = skill.align_burst(np.zeros((4, 4)), short, phase=SIDE_PHASE_CLOSE)
+    assert result.error is None, result.error
+    path = _waypoints(result)
+    assert np.all(path[:, 5] == 1.0), "closing 7.8 mm short catches the cup on a chord"
+    assert result.auto_continue == {"phase": SIDE_PHASE_CLOSE}, "it has to measure again"
+    assert float(path[-1, 0]) > float(short[0]) + 0.005, "it must push in, not back off"
+    assert "CHORD" in result.note
+
+
+def test_a_second_short_insert_refuses_rather_than_closing() -> None:
+    """One correction is the arm; two means the aim or the object moved.
+
+    Re-aiming is only honest while the miss is the thing being corrected - the insert is
+    measured, so a single push lands. A second shortfall is not a depth problem any more,
+    and closing on it would repeat run15 (a chord grip that squeezes the cup out), so the
+    skill withdraws and says so instead.
+    """
+    skill = _skill()
+    _start(skill)
+    skill.align_burst(np.zeros((4, 4)), _hover_eef(), phase=SIDE_PHASE_LOWER)
+    skill.align_burst(np.zeros((4, 4)), _mid_eef(), phase=SIDE_PHASE_DESCEND)
+    skill.align_burst(np.zeros((4, 4)), _beside_eef(), phase=SIDE_PHASE_INSERT)
+    short = _grip_eef(dx=-0.0078)
+    # The arm also lands short of an x setpoint at grip height (run16: 7.8 mm, then 6.0
+    # mm short of a setpoint 8 mm further in), so the loop is allowed two pushes. A miss
+    # that survives both is no longer a depth problem.
+    reaims = 0
+    result = skill.align_burst(np.zeros((4, 4)), short, phase=SIDE_PHASE_CLOSE)
+    while result.auto_continue is not None:
+        assert np.all(_waypoints(result)[:, 5] == 1.0), "it closed on a short insert"
+        reaims += 1
+        assert reaims <= 3, "the insert loop did not give up"
+        result = skill.align_burst(np.zeros((4, 4)), short, phase=SIDE_PHASE_CLOSE)
+    assert reaims == 2, f"expected two re-aims, got {reaims}"
+    assert "refusing to close" in result.note
+    assert "withdrew" in result.note
+
+
+def test_the_close_is_held_long_enough_for_the_pads_to_seat() -> None:
+    """A one-step close hands the agent an open jaw and calls it a grip.
+
+    run14 (2026-12-02) closed on the cup and the very next observation read a 59.2 mm
+    gap on a 50 mm body - fingers 0.0296 of their 0.040 span, i.e. 4.6 mm of air per
+    side, still a step and a half short of the wall. The chunk was ONE action and its
+    note said "lifting is your next move", so the model lifted: the pads reached the
+    cup while rising, cammed it over toward +y, and 28 of 34 parcels ended on the
+    table. The fingers travel the 40 mm at the joint's 0.2 m/s limit (contact ~2
+    steps at the 0.05 s control rate, the squeeze a few more), and the probe has
+    always closed and held 40 steps before lifting - which is why a probe grasp lifts
+    and this one did not. So the close must be a HELD pose, long enough to seat.
+    """
+    skill = _skill()
+    _start(skill)
+    skill.align_burst(np.zeros((4, 4)), _hover_eef(), phase=SIDE_PHASE_LOWER)
+    skill.align_burst(np.zeros((4, 4)), _mid_eef(), phase=SIDE_PHASE_DESCEND)
+    skill.align_burst(np.zeros((4, 4)), _beside_eef(), phase=SIDE_PHASE_INSERT)
+    result = skill.align_burst(np.zeros((4, 4)), _grip_eef(dy=0.001), phase=SIDE_PHASE_CLOSE)
+    path = _waypoints(result)
+    assert path.shape[0] == _SIDE_CLOSE_SETTLE_STEPS
+    # 0.2 m/s over the 40 mm of finger travel is 4 control steps at 0.05 s; a seat
+    # needs contact plus a settle, so anything under 8 steps is the run14 failure.
+    assert path.shape[0] >= 8, "the pads cannot reach a 50 mm body and seat in one step"
+    # A seat, not a move: every held step is the same pose with the jaws shut.
+    assert np.ptp(path[:, :5], axis=0).max() < 1e-9
 
 
 def test_a_grip_that_arrived_off_centre_withdraws_instead_of_closing() -> None:

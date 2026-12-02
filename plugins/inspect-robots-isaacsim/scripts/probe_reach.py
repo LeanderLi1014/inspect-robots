@@ -257,9 +257,25 @@ def main() -> None:
         "(the agent's next two moves); reports the finger pair and whether the cup came up",
     )
     parser.add_argument(
+        "--grip-here",
+        action="store_true",
+        help="with --close-lift: close where the CORRECTED aim left the hand (the skill's "
+        "own path) instead of replaying the burst pose first. The replay is a control - it "
+        "hands the +y offset back and closes on air (fingers 0.0000, cup never moves), so a "
+        "pour measured after it is a pour with an empty hand",
+    )
+    parser.add_argument(
         "--staging",
         default="v1",
         help="comma separated staging variants: v1 (current), v2, v3, v4, v5",
+    )
+    parser.add_argument(
+        "--close-hold",
+        type=int,
+        default=40,
+        help="steps to hold the shut command before the lift, with --close-lift. This is "
+        "the variable run14 got wrong: the skill's close chunk used to be ONE step, so a "
+        "12-step hold is what the fix now gives the pads to seat - measure it against 1-2",
     )
     parser.add_argument(
         "--pour-x",
@@ -373,7 +389,14 @@ def main() -> None:
         return observation
 
     def close_and_lift(pose: np.ndarray, hold: int = 40, lift: float = 0.05) -> object:
-        """Close the jaws on ``pose`` then rise - the two moves an agent makes next."""
+        """Close the jaws on ``pose`` then rise - the two moves an agent makes next.
+
+        ``hold`` is the settle the agent does NOT get from the close chunk unless the
+        skill asks for it: run14 (2026-12-02) lifted one step after the close and the
+        pads had only travelled 26 % of their span, so they reached the cup while
+        rising and cammed it over. The finger pair is printed BEFORE the lift, which is
+        the reading that tells the two apart.
+        """
         observation = obs
         cmd = np.array(
             [pose[0], pose[1], pose[2], pose[3], pose[4], 0.0],
@@ -381,6 +404,12 @@ def main() -> None:
         )
         for _ in range(hold):
             observation = emb.step(Action(cmd)).observation
+        fl, fr = _fingers(emb)
+        print(
+            f"    after {hold} closed steps: fingers=({fl:.4f}, {fr:.4f}) "
+            f"gap={1000.0 * (abs(fl) + abs(fr)):.1f} mm",
+            flush=True,
+        )
         z0 = float(pose[2])
         for i in range(round(lift / 0.002)):
             cmd[2] = z0 + 0.002 * (i + 1)
@@ -656,6 +685,12 @@ def main() -> None:
                     burst_tilt = _cup_tilt(emb)
                     burst_resid = burst_eef[:5] - aim
                     last_burst = burst_eef[:5].copy()
+                    # Where the skill's own descent actually leaves the hand. The
+                    # descent is served on the CORRECTED y (the phase gate's settled
+                    # offset), so this - not the raw aim - is the pose a real close
+                    # happens at. It has to be taken before the control below moves
+                    # the hand back onto the raw aim.
+                    approach_eef = last_burst.copy()
                     # The hold below re-commands the RAW aim - the pose a model reads
                     # back and repeats when it closes the jaws itself. The skill no
                     # longer does that (phase three closes on the corrected y), so this
@@ -730,9 +765,24 @@ def main() -> None:
             # pair is the parity check the pose readback cannot give - a grip centred
             # on a 25 mm-radius cup closes both pads 15 mm in off the 40 mm open span,
             # and a grip 10 mm off centre closes one 25 mm and the other only 5 mm.
-            obs = play(servo_burst(_eef(obs)[:5], last_burst, servo_config))
+            if args.grip_here:
+                # Close where the skill's descent left the hand, which is the corrected
+                # y. Neither the burst replay below nor the raw aim the control just
+                # settled on is that pose: both hand the arm ~13 mm of +y offset back,
+                # one pad then lands inside the barrel and the other in free air, and
+                # the close levers the cup over (tilt 1.571 rad, fingers 0.0000/0.0000)
+                # instead of gripping it - so everything downstream is read off a hand
+                # holding nothing.
+                obs = play(servo_burst(_eef(obs)[:5], approach_eef, servo_config))
+                print(
+                    "# close+lift: closing where the corrected descent left the hand "
+                    f"(y={approach_eef[1]:+.4f}, not the raw aim)",
+                    flush=True,
+                )
+            else:
+                obs = play(servo_burst(_eef(obs)[:5], last_burst, servo_config))
             before = _eef(obs)
-            obs = close_and_lift(before[:5])
+            obs = close_and_lift(before[:5], hold=args.close_hold)
             up_z, up_tilt = _prop_state(emb, "cube_2")
             fl, fr = _fingers(emb)
             print(

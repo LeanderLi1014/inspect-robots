@@ -127,6 +127,20 @@ _SIDE_INSERT_STAGE = "insert"
 #: read -11 mm of in-flight lag as a posture bias, i.e. corrected the wrong way.
 _SIDE_HOVER_HOLD_STEPS = 4
 _SIDE_GRIP_HOLD_STEPS = 2
+#: How long the jaws are held shut after the close, before anything is measured.
+#: The close used to be ONE step, and the note that came with it said "the jaws are
+#: closing now on this step. Lifting is your next move" - so the very next
+#: observation, and the very next lift, happened while the pads were still on their
+#: way in. run14 (2026-12-02) read the gap 0.05 s after the close at 59.2 mm on a
+#: 50 mm cup: fingers 0.0296 of 0.040, i.e. 4.6 mm of air on each side, the pads
+#: still a step and a half short of the wall. The model saw "HELD", lifted at once,
+#: the pads arrived at the cup WHILE RISING, cammed it over toward +y and spilled 28
+#: of 34 parcels; the jaws then finished on air (0.2 mm) and the trial was over. The
+#: fingers travel their 40 mm at the joint's 0.2 m/s limit, so contact is ~2 steps
+#: away and the squeeze settles a few steps after that; the probe has always closed
+#: and held 40 steps before lifting, which is why a probe grasp lifts and this one
+#: did not. 12 steps (0.6 s) is that settle with a margin and 1 % of the budget.
+_SIDE_CLOSE_SETTLE_STEPS = 12
 #: Refuse the next phase when the wrist missed the setpoint it was given by more
 #: than these. A flipped IK branch shows up here first: the sample that tipped a cup
 #: over at x 0.545 had already missed hover by +48 mm in x and 0.12 rad in pitch,
@@ -149,6 +163,20 @@ _SIDE_MAX_Y_CORRECTION = 0.030
 #: centimetre of residual is absorbed by the jaws. Demanding 3 mm refused five of
 #: six grasps that the fingers went on to complete.
 _SIDE_GRIP_TOL = 0.012
+#: How far the pads may sit from the object's AXIS along the approach axis and still
+#: close. Much tighter than ``_SIDE_GRIP_TOL``, because the two axes are not alike:
+#: the fingers close symmetrically along y and therefore CENTRE the object (a 10.5 mm
+#: y offset still closed (0.0255, 0.0270) and lifted), but nothing centres it along x.
+#: An x shortfall means the pad pair closes on a CHORD of the body: run15 stopped
+#: 7.8 mm arm-side of the cup's axis and the 50 mm cup read 42.6 mm between the pads -
+#: 2*sqrt(25^2-13^2) = 42.3 mm, the chord - then the closing pads squeezed the cup out
+#: (42.6 -> 6.5 mm) instead of holding it. 4 mm on a 25 mm radius is a 3 % cosine error.
+_SIDE_INSERT_X_TOL = 0.004
+#: Re-aims along x per grasp. The insert is measured, so one push that carries the whole
+#: miss should land; run16 needed two because this arm also lands SHORT of an x setpoint
+#: at grip height (7.8 mm short of the axis, then 6.0 mm short of a setpoint 8 mm further
+#: in), the same standing bias the y axis has. A third failure is the aim or the object.
+_SIDE_INSERT_RETRIES = 2
 
 
 def side_grasp_height(est: ObjectEstimate) -> float:
@@ -494,6 +522,8 @@ class ServoGraspSkill:
         #: lands on the object (same round: aim -12 mm with a +12 mm bias put the pads at
         #: y=+0.000, the insert never touched the cup, and the lift held).
         self._side_y_shift: float = 0.0
+        #: How many times the insert has been re-aimed along x since this grasp began.
+        self._side_insert_retries: int = 0
 
     def align_burst(
         self,
@@ -608,6 +638,7 @@ class ServoGraspSkill:
         self._side_aim = np.asarray(target, dtype=np.float64).copy()
         self._side_reference = np.asarray(stages[-1][1], dtype=np.float64).copy()
         self._side_y_shift = 0.0
+        self._side_insert_retries = 0
         note = (
             f"servo_grasp: commanding the side grasp to hover at ({hover[0]:.3f}, "
             f"{hover[1]:+.3f}, {hover[2]:.3f}), pitch={hover[4]:+.3f} rad, "
@@ -754,7 +785,53 @@ class ServoGraspSkill:
                 auto_continue={"phase": following},
             )
         if phase == SIDE_PHASE_CLOSE:
-            check = side_check(aim, eef, x_tol=_SIDE_GRIP_TOL, y_tol=_SIDE_GRIP_TOL)
+            check = side_check(aim, eef, x_tol=_SIDE_INSERT_X_TOL, y_tol=_SIDE_GRIP_TOL)
+            # The insert is the one axis the jaws cannot recover for themselves. A miss
+            # in y closes symmetrically and centres the object; a miss in x puts the pad
+            # pair on a chord of it, and closing there squeezes the object out sideways
+            # (run15: 7.8 mm short of the cup's axis, 42.6 mm read between the pads, then
+            # 6.5 mm - the cup gone). So when x is the ONLY thing wrong, push in and
+            # measure again instead of closing or refusing.
+            if (
+                not check.ok
+                and abs(check.dx) > _SIDE_INSERT_X_TOL
+                and abs(check.dy) <= _SIDE_GRIP_TOL
+                and abs(check.dpitch) <= _SIDE_PITCH_TOL
+                and self._side_insert_retries < _SIDE_INSERT_RETRIES
+            ):
+                deeper = np.array(
+                    [
+                        float(eef[0])
+                        + float(
+                            np.clip(
+                                2.0 * (float(aim[0]) - float(eef[0])),
+                                -_SIDE_MAX_Y_CORRECTION,
+                                _SIDE_MAX_Y_CORRECTION,
+                            )
+                        ),
+                        float(eef[1]),
+                        float(eef[2]),
+                        float(eef[3]),
+                        float(eef[4]),
+                    ]
+                )
+                waypoints = servo_burst(eef, deeper, self.config)
+                self._side_insert_retries += 1
+                return ToolResult(
+                    chunk=ActionChunk(actions=[Action(data=w) for w in waypoints]),
+                    note=(
+                        f"servo_grasp: holding the jaws OPEN - the pads stopped "
+                        f"{abs(check.dx) * 1000:.1f} mm "
+                        f"{'short of' if check.dx < 0 else 'past'} the object's axis, and "
+                        "closing there catches it across a CHORD, not its diameter: the "
+                        "pads then squeeze it out sideways and the gap ends up narrower "
+                        "than the body. y and pitch are fine, so this is only depth. "
+                        f"Pushing in to x={deeper[0]:.3f} at constant height and re-measuring "
+                        "before the jaws come in."
+                    ),
+                    target=deeper,
+                    auto_continue={"phase": SIDE_PHASE_CLOSE},
+                )
             self._clear_side()
             if not check.ok:
                 retreat = np.array(
@@ -778,12 +855,22 @@ class ServoGraspSkill:
                     target=waypoints[-1],
                 )
             pose = np.array([aim[0], aim[1], aim[2], aim[3], aim[4], 0.0], dtype=np.float64)
+            # Hold the shut command long enough for the pads to reach the body and
+            # seat - see ``_SIDE_CLOSE_SETTLE_STEPS``. The report is written for the
+            # state this chunk ENDS in, so it may only promise a grip the fingers can
+            # actually have closed on by then.
             return ToolResult(
-                chunk=ActionChunk(actions=[Action(data=pose)]),
+                chunk=ActionChunk(
+                    actions=[Action(data=pose) for _ in range(_SIDE_CLOSE_SETTLE_STEPS)]
+                ),
                 note=(
                     f"servo_grasp: pads on the object (dx={check.dx * 1000:+.1f} mm, "
                     f"dy={check.dy * 1000:+.1f} mm) at grip height, so the jaws are closing "
-                    "now on this step. Lifting is your next move."
+                    f"and were held shut for {_SIDE_CLOSE_SETTLE_STEPS} steps so the pads "
+                    "can seat on the body. The gap in the sensor line is the grip: lift once "
+                    "it reads HELD and sits within a few millimetres of the object's own "
+                    "width - a gap still several millimetres wide means the pads have not "
+                    "arrived, and lifting then drags them up the wall."
                 ),
                 target=pose,
             )
@@ -794,6 +881,7 @@ class ServoGraspSkill:
         self._side_aim = None
         self._side_reference = None
         self._side_y_shift = 0.0
+        self._side_insert_retries = 0
 
 
 def servo_grasp_tool(run: ToolRun, *, name: str = "servo_grasp") -> Tool:
@@ -814,7 +902,10 @@ def servo_grasp_tool(run: ToolRun, *, name: str = "servo_grasp") -> Tool:
                 "checkpoint half way down, measures again, finishes the descent beside "
                 "the object, measures once more, inserts and closes the jaws, "
                 "reporting every phase - so do NOT send a separate close after it; "
-                "lift once the report says the jaws are closing. A top grasp closes "
+                "lift once the sensor line reads HELD with a gap at the object's own "
+                "width (the close is held shut for a beat so the pads can seat - a gap "
+                "still several millimetres wide means they have not arrived yet). A top "
+                "grasp closes "
                 "only when you tell it to. If a phase refuses it says why, and the "
                 "object may have been touched on the way: re-read it before retrying."
             ),

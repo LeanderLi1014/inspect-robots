@@ -40,14 +40,14 @@ THREE THINGS THIS RIG HAD TO LEARN, all of which produced convincing fake data:
   and PhysX resolves a particle squeezed against it by popping it out the far
   side. The probe therefore uses the same 19 mm bore inside a thick-walled cup:
   the pour angle depends only on ``R`` and the rim's height, never on the outside.
-* NOT SOLVED YET: the simulated particle positions are not readable back through
-  the USD ``points`` attribute. It keeps the spawn values (mean z 0.3400, biggest
-  move 0.0 mm over 30 steps) whether the particle set is created before or after
-  physics loads, so this rig can say "the water is there" but not yet "this is how
-  much came out". Until a readback exists (render the particles and count pixels,
-  or a PhysX tensor/particle API), the numbers this script prints describe the
-  SPAWN CLOUD, not a pour. The analytic curve in the docstring above is the only
-  trustworthy angle data so far.
+* The USD ``points`` attribute kept the spawn values (mean z 0.3400, biggest move
+  0.0 mm over 30 steps) because IsaacLab's ``env_cfg.sim.use_fabric`` defaults to
+  True, and its own docstring says what that does: "This flag allows disabling the
+  synchronization and reading the data directly from the physics buffers." The
+  particles were always being simulated - they were simply never written back to
+  the USD stage this rig reads. Turning fabric off for this one probe restores the
+  sync (``/physics/updateParticlesToUsd`` is on by default). If a future run ever
+  prints "biggest move 0.0 mm" again, suspect that setting, not the physics.
 """
 
 from __future__ import annotations
@@ -150,6 +150,42 @@ def _analytic(fill: float) -> float:
     return math.degrees(lo)
 
 
+def _enable_particle_writeback() -> dict[str, object]:
+    """Turn every physics->USD write-back switch on and report what they were.
+
+    ``updateParticlesToUsd`` ships False in this app configuration, and PhysX only
+    writes the simulated points back while the particle authoring path is enabled -
+    neither is on by default here. IsaacLab sets the first two from ``use_fabric``;
+    the third is nobody's business but ours.
+    """
+    import carb
+
+    settings = carb.settings.get_settings()
+    keys = (
+        "/physics/updateToUsd",
+        "/physics/updateParticlesToUsd",
+        "/physics/enableParticleAuthoring",
+    )
+    before = {key: settings.get(key) for key in keys}
+    for key in keys:
+        settings.set(key, True)
+    return before
+
+
+def _snapshot(stage: object) -> dict[str, str]:
+    """Every attribute on the particle prim, first element, as a string."""
+    prim = stage.GetPrimAtPath(WATER_PATH)
+    out: dict[str, str] = {}
+    for attr in prim.GetAttributes():
+        val = attr.Get()
+        try:
+            first = tuple(round(float(c), 5) for c in val[0]) if len(val) else None
+            out[attr.GetName()] = f"n={len(val)} first={first}"
+        except TypeError:
+            out[attr.GetName()] = f"{val}"
+    return out
+
+
 def _add_liquid(stage: object, spawn: np.ndarray) -> None:
     """Create the particle system, the water material and the particles.
 
@@ -224,6 +260,15 @@ def main() -> None:
         from isaaclab.assets import RigidObjectCfg
 
         scene_hook(env_cfg)
+        # Readback needs the physics->USD sync that fabric replaces. See the third
+        # bullet in the module docstring: without this the points attribute keeps
+        # the spawn cloud no matter how long the sim runs.
+        sim_cfg = getattr(env_cfg, "sim", None)
+        if sim_cfg is None or not hasattr(sim_cfg, "use_fabric"):
+            print("# WARNING: no env_cfg.sim.use_fabric - particle readback may be stale")
+        else:
+            sim_cfg.use_fabric = False
+            print("# fabric off: physics state is synced to USD, so points is live")
         terminations = getattr(env_cfg, "terminations", None)
         for name in ("cube_1_dropping", "cube_2_dropping", "cube_3_dropping", "success"):
             if terminations is not None and hasattr(terminations, name):
@@ -232,7 +277,11 @@ def main() -> None:
         cup = getattr(env_cfg.scene, CUP_SLOT)
         cup.init_state = RigidObjectCfg.InitialStateCfg(pos=list(RIG_POS), rot=[0, 0, 0, 1])
         _add_liquid(omni.usd.get_context().get_stage(), spawn)
-        print(f"# liquid created during scene setup at {WATER_PATH}", flush=True)
+        before = _enable_particle_writeback()
+        print(
+            f"# liquid created at {WATER_PATH}; write-back switches were {before}",
+            flush=True,
+        )
 
     emb = IsaacSimEmbodiment(
         task_id="Isaac-Stack-Cube-Franka-IK-Abs-v0",
@@ -284,10 +333,14 @@ def main() -> None:
             return np.array([*RIG_POS, 0.0, math.sin(half), 0.0, math.cos(half)], dtype=np.float64)
 
         start = read_world()
+        snap0 = _snapshot(stage)
         for _ in range(30):  # let the column settle inside the held cup
             _restore_prop(emb, CUP_SLOT, pose_at(0.0))
             emb.step(Action(cmd))
         settled = read_world()
+        snap1 = _snapshot(stage)
+        changed = {k: (snap0.get(k), snap1.get(k)) for k in snap1 if snap0.get(k) != snap1.get(k)}
+        print(f"# attributes that moved in 30 steps: {changed or 'none'}", flush=True)
         moved = float(np.abs(settled - start).max())
         state_label = (
             "moved"

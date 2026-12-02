@@ -36,11 +36,14 @@ class WaterSpec:
     """
 
     radius: float = 0.0025
-    spacing: float = 0.0056
-    layers: int = 2
-    #: Centre height of the first layer. The bore floor is 3 mm below it, so the
-    #: bottom layer rests on the cone's floor circle rather than hovering.
-    z0: float = 0.109
+    spacing: float = 0.0052
+    layers: int = 3
+    #: Centre height of the first layer, relative to the cup's own origin. The bore
+    #: floor is 2.5 mm below it, so the bottom layer rests on the floor circle
+    #: rather than hovering. It went 0.109 -> 0.1085 on 2026-12-02 with the third
+    #: layer: the crown of a 3-layer stack has to stay one whole parcel radius under
+    #: the rim, and 19 mm of bore depth leaves 0.5 mm of slack to buy it with.
+    z0: float = 0.1085
     #: The cup's bore, in WORLD z (the cup stands on its 2 mm foot). These four
     #: numbers are the mouth the pour is bought with: ``general_assets.make_cup``
     #: authors the same cone, and a test binds the two files together.
@@ -148,15 +151,27 @@ SIDE_HELD_ROOT_DROP = 0.072
 # the wrist belongs that far -y of the bowl's centre.
 MOUTH_REACH = round(CUP_RIM_Z - SIDE_GRIP_Z, 4)
 POUR_Z = 0.22
-BOWL_R_OUT = 0.075
-# The census scores a parcel as poured when it lands this close to the bowl
-# centre - tighter than the bowl's own inner wall, so a spill down the outside
-# of it never counts. The pour geometry is sized against this disc, not the wall.
-CENSUS_BOWL_R = 0.055
-# A parcel within that disc but ABOVE this height is not in the bowl at all: it is
-# still inside a cup held over the mouth. The 2026-11-27 probe read 14/14 "poured"
-# that way while every parcel sat at z~0.16 in the jaws, so the census needs z too.
-CENSUS_BOWL_Z = 0.045
+# The bowl's authored cavity, mirrored from ``general_assets.make_bowl`` (the same
+# "one fact in two files" the cup's bore already has). A bowl is a FUNNEL, so its
+# inner radius is a function of height - the census cannot describe it with one
+# disc: a parcel resting on the wall sits at a smaller radius the lower it is, and
+# a single disc would call a wall-resting parcel spilled while calling a parcel
+# under the rim poured. Its base is the asset's own origin (it rests on the table),
+# so these numbers are already in the table frame - no foot term.
+#
+# Widened 2026-12-02 (150 -> 180 mm across): run13's parcels landed 87-109 mm off
+# the bowl's centre and the old 75 mm rim was never in that distribution. The rim
+# now starts at 0.630, 65 mm clear of the cup's outer wall at 0.565, and the
+# derived search window's far edge is 0.845, still inside the 0.85 workspace.
+BOWL_R_OUT = 0.090
+BOWL_DEPTH = 0.066
+BOWL_WALL = 0.004
+BOWL_R_BASE = 0.034
+BOWL_FLOOR_Z = 0.009
+BOWL_RIM_DROP = 0.0025
+BOWL_RIM_Z = BOWL_DEPTH
+BOWL_R_FLOOR = round(BOWL_R_BASE - BOWL_WALL, 6)
+BOWL_R_RIM = round(BOWL_R_OUT - BOWL_WALL, 6)
 #: The pour is a ROLL, not a pitch. In a loaded side grasp this arm's pitch axis
 #: saturates near -0.5 rad (j5 pinned at its +2.897 limit) after only ~0.7 rad of
 #: travel, which lays the cup over POUR_PITCH_MAX_TILT - short of the angle at which
@@ -165,52 +180,54 @@ CENSUS_BOWL_Z = 0.045
 #: two reaches, gained zero, and left 9 of 13 parcels in the cup. With the grasp
 #: pitch held, the ROLL lays the cup over about one-for-one, and a positive yaw
 #: lays it toward +y, so that is the axis the notes send the model down.
-POUR_YAW_START = 1.2  # cup tilt ~60 deg: the first step of the roll that empties
+POUR_YAW_START = 1.35  # cup tilt ~64 deg: the first step clears what the cone needs
 POUR_YAW_END = 1.5  # cup tilt ~68 deg: a full pour, still inside the yaw bound
 POUR_ROLL_STEP = 0.25  # == grasp_fsm.HELD_YAW_STEP, the governor's held-turn cap
 POUR_PITCH_MAX_TILT = 40  # deg: all the pitch dim actually delivers under load
 POUR_MIN_TILT = 60  # deg: past this the rim is the lowest point (probe_tilt)
+POUR_START_TILT = 64  # deg: what the first roll step buys, 4 deg past the emptying angle
 _ROI_MARGIN = 0.035
 
 POUR_NOTES = (
     'SIDE GRASP: call servo_grasp with approach="side" and the cup\'s blob. The hand '
     "approach axis points along world +x, so the wrist leads in from the arm side and "
-    "the pads separate along world y. The tool derives the tilt and the grip height "
-    "from the cup's own extent and names both in its report - do not aim a height or "
-    "an angle yourself. It stages the approach: hover aside, rotate, lower to a "
-    "checkpoint, then finish beside the body and close. Never descend upright onto "
-    "the rim.\n"
+    "the pads separate along world y. The tool derives the tilt and grip height from "
+    "the cup's extent - do not aim either yourself. It stages the approach: hover "
+    "aside, rotate, lower to a checkpoint, then finish beside the body and close. "
+    "Never descend upright onto the rim.\n"
     "THE GRASP RUNS ITSELF: a side grasp plays in phases - hover, lower, descend, "
     "insert, close - each starting from a measurement of the wrist, not from your "
-    "numbers. Every phase reports itself. When the report says the jaws are closing "
-    "the cup is held: lift it, and do NOT send your own close. A phase that refuses "
-    "says why, and the hand may have brushed the cup on the way - re-read it before "
+    "numbers. Every phase reports itself. The CLOSE report means the jaws were TOLD "
+    "to shut, not that the cup is in them: the command is held a beat so the pads can "
+    "travel the last few mm. Do NOT send your own close, and do NOT lift on that "
+    "report - lift only once the sensor line reads HELD. A phase that refuses says "
+    "why, and the hand may have brushed the cup on the way - re-read it before "
     "retrying, and do not repeat the same descent from the same posture.\n"
-    "CONTACT: the measured side grasp settles at a 43-49 mm gap. A 40-52 mm gap "
-    "with HELD is a body grip; a gap under 40 mm is one wall or air. The cup root "
-    f"sits about {1000 * SIDE_HELD_ROOT_DROP:.0f} mm below the wrist in this pose. Do "
-    "not re-open/re-close to test it.\n"
-    "LIFT: keep the tilt the grasp used (its report says what it was, and state[eef] "
-    "reads it back) and raise in small stages until the cup is well clear of the "
-    "table, reading the sensor after each stage. A stable gap means the water is "
-    "sloshing, not that the cup is lost.\n"
+    "CONTACT: a body grip settles at a 43-49 mm gap AT THE CLOSE; the gap creeps "
+    "narrower as the cup seats, so read it there, not mid-pour. "
+    "SEATING (wider than the cup, e.g. 59 mm) = pads still closing or on its rim: hold "
+    "still, re-read, and a raise is refused. At the close a gap under 40 mm is one "
+    "wall or air.\n"
+    "LIFT: keep the grasp tilt (its report names it; state[eef] reads it back) and "
+    "raise in small stages until the cup is clear of the table, reading the sensor "
+    "between. A stable gap means the water is sloshing, not that the cup is lost.\n"
     "POUR GEOMETRY (ROLL, NOT PITCH): loaded, PITCH has almost no travel - it sits "
     f"near -0.5 rad (j5 at its limit) and lays the cup over only ~{POUR_PITCH_MAX_TILT} "
     f"deg, short of the ~{POUR_MIN_TILT} deg the mouth needs. The ROLL does: leave "
     "pitch at the grasp tilt and sweep the YAW, which lays the cup over by about the "
-    f"radians you ask ({POUR_YAW_START:.1f} ~ {POUR_MIN_TILT} deg, {POUR_YAW_END:.1f} ~ "
+    f"radians you ask ({POUR_YAW_START:.2f} ~ {POUR_START_TILT} deg, {POUR_YAW_END:.2f} ~ "
     "68 deg), and a POSITIVE yaw lays it toward +y. So the mouth ends +y of the pads: "
     f"park the wrist {1000 * MOUTH_REACH:.0f} mm to -y of the bowl's CENTRE, x level "
     "with it, and pour LOW - z 0.15 is the footprint floor - so parcels drop in rather "
-    f"than bounce out. Sweep yaw POSITIVE in <= {POUR_ROLL_STEP:.2f} rad steps with a "
-    "settle between, stopping as soon as parcels leave; they keep the swing, so aim a "
-    "few cm further -y. Do NOT unroll the roll toward zero: 0.3-0.8 rad IS the tilt "
-    "you came for, not drift.\n"
-    "SET DOWN: after the pour roll the yaw back toward the grasp posture AT HEIGHT, "
-    "travel to a clear spot BESIDE the bowl (the wrist is refused below z=0.15 inside "
-    "its footprint), descend to the side-grasp height, then open. Opening is refused "
-    "above the release gate.\n"
-    "WATER: ~13 loose 5 mm blue balls in the cup's shallow cone, never grasp one.\n"
+    f"than bounce out. Sweep yaw POSITIVE in <= {POUR_ROLL_STEP:.2f} rad steps, "
+    "settling between, keep sweeping until a settle sheds nothing; keep the swing, so "
+    "aim a few cm further -y. Do NOT unroll WHILE POURING: 0.3-0.8 "
+    "rad IS the tilt you came for, not drift.\n"
+    "SET DOWN: roll the yaw back to the grasp value AT HEIGHT in <= 0.25 steps - an "
+    "OPEN is refused over 0.25 rad off (run13's rim landing) - travel "
+    "BESIDE the bowl (the wrist is refused below z=0.15 there), descend to the grasp "
+    "height, aim ~0.1 UNDER the grasp yaw (asks land high at this pitch), then open.\n"
+    "WATER: ~34 loose 5 mm blue balls in the cup's cone, never grasp one.\n"
 )
 
 TASKS: dict[str, TaskSpec] = {
@@ -248,7 +265,12 @@ TASKS: dict[str, TaskSpec] = {
         # to 1040. At the old 500 the plan did not fit its own cap: run6 spent 351
         # steps failing the align, then ran out mid-descent at z~0.2 with the jaws
         # still open, never touching the cup.
-        max_steps=1500,
+        #
+        # The cap went 1500 -> 1700 on 2026-12-02 with the yaw step calibration
+        # (_EEF_MAX_STEP 0.05 -> 0.0125 rad/step): a roll that used to be sized at 5
+        # steps per 0.25 rad now gets 20, and run17's ~1.9 rad of total yaw travel
+        # (pour out, pour back, right the cup) costs ~110 steps more than it did.
+        max_steps=1700,
         episode_len_s=90.0,
         lift_z=0.10,
         object_z_max=0.15,
@@ -410,6 +432,23 @@ def _bore_radius(water: WaterSpec, z: float) -> float:
     return water.bore_r_floor + t * (water.bore_r_rim - water.bore_r_floor)
 
 
+def _bowl_inner_radius(z: float) -> float:
+    """Radius of the bowl's cavity at table height ``z``.
+
+    The same curve ``general_assets.make_bowl`` lathes and collides: flat at
+    ``BOWL_R_FLOOR`` below the cavity floor, the funnel's sine above it, and
+    ``BOWL_R_RIM`` from the lip up. A parcel's CENTRE inside this radius is inside
+    the bowl - a resting parcel never has its centre past the wall it rests on.
+    """
+    span = BOWL_RIM_Z - BOWL_RIM_DROP - BOWL_FLOOR_Z
+    t = (z - BOWL_FLOOR_Z) / span
+    if t <= 0.0:
+        return BOWL_R_FLOOR
+    if t >= 1.0:
+        return BOWL_R_RIM
+    return BOWL_R_FLOOR + (BOWL_R_RIM - BOWL_R_FLOOR) * math.sin(0.5 * math.pi * t)
+
+
 def _water_positions(
     cup_pos: tuple[float, float, float], water: WaterSpec
 ) -> list[tuple[float, float, float]]:
@@ -465,13 +504,21 @@ def _make_scene_hook(spec: TaskSpec, assets: dict[str, Path]) -> Any:
             max_depenetration_velocity=5.0,
             disable_gravity=False,
         )
+        # A parcel must stop where it lands. IsaacLab writes these damping values
+        # onto the rigid body it builds, so they have to be here too and not only
+        # in the USD: ``RigidBodyPropertiesCfg`` defaults are 0.0 and an explicit
+        # 0 overwrites the authored attribute. Run13's 223 x 583 mm spread is what
+        # 0/0 looks like - rolling is the ball's dominant motion and friction does
+        # not touch it.
         parcel_props = RigidBodyPropertiesCfg(
             solver_position_iteration_count=16,
             solver_velocity_iteration_count=1,
-            max_angular_velocity=30.0,
+            max_angular_velocity=15.0,
             max_linear_velocity=3.0,
             max_depenetration_velocity=0.5,
             disable_gravity=False,
+            linear_damping=0.3,
+            angular_damping=1.2,
         )
         scene = env_cfg.scene
         for ent in spec.entities:
@@ -536,9 +583,8 @@ def _base_notes(spec: TaskSpec) -> str:
         "SERVO_GRASP TOOL (your aligner): servo_grasp(note=..., blob=<i>, "
         'approach="side" or "top") perceives blob i from RGB-D and returns '
         "absolute waypoints onto its body. 'side' grips a tall object by its body from "
-        "the arm side and keeps it upright: the tool chooses the tilt and the grip "
-        "height from the object's own extent and this arm's reach, and its report "
-        "names both, so compute neither. 'top' descends onto the object from "
+        "the arm side and keeps it upright, choosing the tilt and grip height from the "
+        "object's extent itself - compute neither. 'top' descends onto the object from "
         "above. Call it while the arm is still clear of the objects - once the hand "
         "looms over them the depth foreground sees the arm. After it plays, compare "
         "state[eef] with the point its report names.\n"
@@ -582,10 +628,10 @@ def _base_notes(spec: TaskSpec) -> str:
         "1. LOOK: read base_rgb, apply BINDING, remember which object[i] is "
         "the cup and which is the bowl.\n"
         "2. ALIGN: with the arm at rest, servo_grasp(blob=<cup i>, "
-        'approach="side"). The tool owns the tilt and the grip height and its '
-        "report names them; the side grasp then plays its own phases through to the "
-        "close, so do not send a close of your own after it. A phase that stops short "
-        "may have brushed the cup - re-read it before trying again.\n"
+        'approach="side"). The tool owns the tilt and the grip height and plays its '
+        "own phases through to the close, so do not send a close of your own after it. "
+        "A phase that stops short may have brushed the cup - re-read it before trying "
+        "again.\n"
         "3. CLOSE (top grasp only): gripper 0.0, sleep, read the sensor (expect HELD at the "
         "gap the task notes call good). A gap well under the object's own width "
         "means air or a single wall: the latch "
@@ -612,12 +658,15 @@ def _pour_report(emb: Any, spec: TaskSpec) -> None:
         return
     try:
         scene = env.unwrapped.scene
+        water = spec.water
+        if water is None:
+            return
         cup = next(e for e in spec.entities if e.slot == spec.target_slot)
         bowl = next((e for e in spec.entities if e.kind == "bowl"), None)
         if bowl is None:
             return
         cx, cy, cz = (float(v) for v in scene[cup.slot].data.root_pos_w[0])
-        bx, by = (float(v) for v in scene[bowl.slot].data.root_pos_w[0][:2])
+        bx, by, bz = (float(v) for v in scene[bowl.slot].data.root_pos_w[0])
         parcels = _water_entities(spec)
         # Within 20 deg of horizontal counts as a side grasp: the pads still
         # separate along y and the body is gripped from the arm side, which is
@@ -631,13 +680,35 @@ def _pour_report(emb: Any, spec: TaskSpec) -> None:
         for name, _, _ in parcels:
             x, y, z = (float(v) for v in scene[name].data.root_pos_w[0])
             zs.append(z)
-            if math.hypot(x - bx, y - by) <= CENSUS_BOWL_R:
-                # Inside the disc is not inside the bowl: a cup held over the mouth
-                # has its parcels there while they are still in the jaws.
-                if z <= CENSUS_BOWL_Z:
+            reach = math.hypot(x - bx, y - by)
+            # Heights are measured from the BOWL'S OWN ROOT, not from world 0. The
+            # bowl settles onto the bench with its root at z~-0.004 (the collision
+            # surface of the bench sits below the world origin), so a parcel resting
+            # on its floor reads z=0.007 in world z - and a world-z test called all
+            # seven of run13's parcels "under the bowl" while they sat in it. The
+            # cavity is authored about the asset's own origin, so that is the frame
+            # to score in. One parcel RADIUS of slack absorbs how deep a 5 mm sphere
+            # settles into the floor slab; a parcel pushed UNDER the bowl is a whole
+            # floor thickness (8 mm) below the threshold, so it still reads as lost.
+            lift = z - bz
+            if reach <= _bowl_inner_radius(lift) and lift <= BOWL_RIM_Z:
+                # Inside the bowl means inside its CAVITY, not inside a disc around
+                # it: the wall slopes, so the radius a parcel can sit at depends on
+                # how high it is. Under the cavity floor is the table in the bowl's
+                # shadow (only reachable if the bowl is lifted), never a pour.
+                if lift >= BOWL_FLOOR_Z - water.radius:
                     in_bowl += 1
                 else:
-                    above += 1
+                    stray += 1
+                    print(
+                        f"[pour] ball under the bowl {name}: z={z:.3f} "
+                        f"({lift:+.3f} above its base, floor at {BOWL_FLOOR_Z:.3f})",
+                        flush=True,
+                    )
+            elif reach <= BOWL_R_RIM and lift > BOWL_RIM_Z:
+                # Over the mouth but up at jaw height: still in the cup. The
+                # 2026-11-27 probe read 14/14 "poured" that way.
+                above += 1
             elif math.hypot(x - cx, y - cy) <= 0.035:
                 in_cup += 1
             else:
@@ -645,7 +716,8 @@ def _pour_report(emb: Any, spec: TaskSpec) -> None:
                 print(f"[pour] stray ball {name}: x={x:.3f} y={y:.3f} z={z:.3f}", flush=True)
         print(
             f"[pour] CENSUS of {len(parcels)} balls: {in_bowl} in the bowl ("
-            f"x={bx:.3f}), {in_cup} still in the cup (x={cx:.3f}), {stray} on the "
+            f"x={bx:.3f}, base z={bz:+.3f} - heights are read from that base), "
+            f"{in_cup} still in the cup (x={cx:.3f}), {stray} on the "
             f"table; cup z={cz:.3f} (on the table ~0.00, in the jaws "
             f"~{POUR_Z - held_root_drop:.2f}, below 0.00 = off it), ball z "
             f"{min(zs):.3f}..{max(zs):.3f}",
@@ -653,17 +725,9 @@ def _pour_report(emb: Any, spec: TaskSpec) -> None:
         )
         if above:
             print(
-                f"[pour] {above} ball(s) inside the bowl's disc but still above its rim "
-                f"(z > {CENSUS_BOWL_Z:.3f}): held over the mouth, not poured",
+                f"[pour] {above} ball(s) inside the bowl's mouth but still above its rim "
+                f"(z > {BOWL_RIM_Z:.3f}): held over the mouth, not poured",
                 flush=True,
             )
-        print(
-            f"[pour] CENSUS of {len(parcels)} balls: {in_bowl} in the bowl ("
-            f"x={bx:.3f}), {in_cup} still in the cup (x={cx:.3f}), {stray} on the "
-            f"table; cup z={cz:.3f} (on the table ~0.00, in the jaws "
-            f"~{POUR_Z - held_root_drop:.2f}, below 0.00 = off it), ball z "
-            f"{min(zs):.3f}..{max(zs):.3f}",
-            flush=True,
-        )
     except Exception as exc:  # a census must never be the reason a run dies
         print(f"[pour] ball census unavailable ({exc!r})", flush=True)

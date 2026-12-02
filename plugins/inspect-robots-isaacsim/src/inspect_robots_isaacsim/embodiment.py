@@ -114,7 +114,14 @@ _EEF_WORKSPACE_LIMITS: tuple[tuple[float, float], ...] = (
     (0.15, 0.75),  # x: reach in front of the arm
     (-0.45, 0.45),  # y: lateral sweep over the table
     (0.0, 0.6),  # z: table top to well above the workspace
-    (-np.pi / 2, np.pi / 2),  # yaw: jaw rotation about world +z (rad)
+    # yaw: jaw rotation about world +z (rad). This is the POUR roll, so its ceiling is
+    # 1.75 and not a quarter turn: the loaded pitch walls at -0.45 rad (run11, 2026-12-01)
+    # and the roll is the only dim that still lays the cup over, which it has to do to
+    # ~68 deg (1.5 rad) and may later want more. The governor's own bound is 1.65
+    # (grasp_fsm.YAW_LIMIT) and j7 travels to +-2.897, so this range is None of them
+    # binding by accident: it is deliberately looser than the governor, never in front
+    # of it, or the pre-check would accept a yaw the action space quietly truncates.
+    (-np.pi / 2 - 0.18, np.pi / 2 + 0.18),  # yaw: jaw rotation about world +z (rad)
     # pitch: tilt about world +y (rad); 0 = upright top-down. Both signs are open
     # because the approach direction is chosen with the same number: a side grasp
     # at -pi/2 comes in along world +x, at +pi/2 along -x. The ceilings are past
@@ -132,7 +139,19 @@ _EEF_WORKSPACE_LIMITS: tuple[tuple[float, float], ...] = (
 # cap (the first attempt) made moves play in 1-5 steps and the readback lag the
 # setpoint by several cm, which sent the LLM into a "re-command -> re-lag" loop.
 # A full gripper open/close sweep needs ~80 steps.
-_EEF_MAX_STEP = (0.003, 0.003, 0.002, 0.05, 0.05, 0.0125)
+#
+# YAW was the last dim still carrying an uncalibrated cap, and at 0.05 rad/step it
+# was ~4x too fast. The probe of 2026-12-02 (bare hand, pitch -1.25, x=0.62,
+# z=0.225) needed the full 40-step settle before the measured yaw stopped moving,
+# which fits a controller that eats ~14% of the remaining yaw error per step. A
+# move_to that sizes its chunk from 0.05 therefore plays a 0.25 rad turn in 5 steps
+# and lands half way; run17 shows exactly that - every "readback + 0.25" command
+# advanced the wrist 0.12, so the model chased its own tail for 40 steps and only
+# reached 1.15 of the 1.35 it asked for. At 0.0125 the same turn gets 20 steps,
+# which is where the residual falls under 5%. The dim also runs out of joint travel
+# before it runs out of torque: at this reach j5 sits on its +2.897 limit, so a yaw
+# target is approached, never snapped to - do not read a settled gap as a failure.
+_EEF_MAX_STEP = (0.003, 0.003, 0.002, 0.0125, 0.05, 0.0125)
 # Stack Franka tasks observe ``eef_pos`` at an ``ee_frame`` offset from the
 # ``panda_hand`` body the IK action term commands (stack_env_cfg: hand + a
 # [0, 0, 0.1034] offset in the hand frame). ``_install_ik_action`` gives the IK
