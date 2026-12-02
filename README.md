@@ -21,6 +21,7 @@ If you know [Inspect AI](https://inspect.aisi.org.uk/), this is that for robotic
 [![Coverage](https://img.shields.io/badge/coverage-100%25-brightgreen)](https://github.com/robocurve/inspect-robots/actions/workflows/ci.yml)
 [![Docs coverage](https://img.shields.io/badge/public%20docstrings-100%25-brightgreen)](https://github.com/robocurve/inspect-robots/actions/workflows/ci.yml)
 
+[**Demo**](#watch-it-pour) ·
 [**Documentation**](https://github.com/robocurve/inspect-robots/tree/main/docs) ·
 [Quickstart](https://github.com/robocurve/inspect-robots/blob/main/docs/guide/quickstart.md) ·
 [Rig reference](https://github.com/robocurve/inspect-robots/blob/main/docs/guide/rig-reference.md) ·
@@ -30,6 +31,30 @@ If you know [Inspect AI](https://inspect.aisi.org.uk/), this is that for robotic
 
 > [!NOTE]
 > This project is in early development. The API may change between releases, so pin a version before depending on it.
+
+---
+
+## Watch it pour
+
+A language-model policy driving a Franka Panda through a full pick-and-pour
+cycle in Isaac Sim: grasp a cup by its body, lift it clear of the table, roll
+the wrist until the cup tips past its own rim angle, then set it back down
+upright. The policy sees one RGB-D camera and a set of text sensor lines — it
+is never handed the simulator's object poses.
+
+<p align="center">
+  <img src="https://github.com/LeanderLi1014/inspect-robots/raw/pour_cup/plugins/inspect-robots-isaacsim/docs/media/cup-pour-loop.gif" alt="A Franka Panda grasps a cup by its body, pours the contents into a bowl, and sets the cup back down upright" width="440">
+</p>
+
+<p align="center"><sub>Wrist camera, whole cycle, 2x speed</sub></p>
+
+[Full sequence at full resolution](https://github.com/LeanderLi1014/inspect-robots/blob/pour_cup/plugins/inspect-robots-isaacsim/docs/media/cup-pour-sequence.mp4) ·
+[Close-up](https://github.com/LeanderLi1014/inspect-robots/blob/pour_cup/plugins/inspect-robots-isaacsim/docs/media/cup-pour-closeup.mp4) ·
+[What each phase does, and what this demo does not claim](https://github.com/LeanderLi1014/inspect-robots/blob/pour_cup/plugins/inspect-robots-isaacsim/docs/cup-pour-demo.md)
+
+> The demo runs in simulation. The cup holds 34 rigid spheres rather than a
+> fluid, and the depth buffer is noiseless; both are stated plainly in the
+> walkthrough, along with the parts of the cycle this recording does not prove.
 
 ---
 
