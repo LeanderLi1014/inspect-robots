@@ -625,12 +625,24 @@ def _held_governor(grasp_fsm: Any) -> Any:
     return governor
 
 
-def test_spawn_height_guess_misreads_a_face_grip_until_measured() -> None:
+def test_no_width_is_invented_before_a_span_is_measured() -> None:
+    """A grip is not compared against a width nobody measured.
+
+    The old code seeded the width from the object's height in the scene
+    (``2000 * root_z``, i.e. 40.6 mm for this 44.6 mm cube). For a cup standing on
+    its base the same guess is 4.6 mm - off by a factor of ten - and it arrives
+    exactly when the depth span has not, so the gap gate compared a real grip
+    against a number that meant nothing.
+
+    What replaces it is not a better guess: the governor simply keeps reporting
+    that it does not know, and the latch falls back to the fingers alone until a
+    measured span lands.
+    """
     grasp_fsm = _load_grasp_fsm()
     governor = _held_governor(grasp_fsm)
-    # 2000 * z(root) = 40.6 mm, but the pads span the true 44.6 mm faces.
-    assert abs(governor._cube_width_mm - 40.6) < 1e-6
-    assert "edges/corners" in governor.status_lines()[0]
+    assert governor._cube_width_mm is None, "a width was invented from the scene"
+    assert governor.jaw_air_mm() is None, "air was computed against a made-up width"
+    assert "edges/corners" not in governor.status_lines()[0]
     governor.set_cube_width_mm(44.6)
     assert "face-to-face contact" in governor.status_lines()[0]
 
@@ -1720,7 +1732,10 @@ def test_the_pour_rolls_the_cup_over_the_rim_from_one_wrist_spot() -> None:
     # nothing visible, after which the model abandons the roll exactly as it did in
     # run11. Keep 3 deg of slack, and say so in the notes the model reads.
     assert geo.POUR_START_TILT >= geo.POUR_MIN_TILT + 3
-    assert f"{geo.POUR_START_TILT} deg" in geo.POUR_NOTES
+    # ...but the margin now lives in the CONSTANTS, not in the prompt. Quoting
+    # "64 deg" handed the model a target to hit instead of a result to look for, so
+    # the prompt asks it to judge the pour by what leaves the mouth.
+    assert f"{geo.POUR_START_TILT} deg" not in geo.POUR_NOTES
     assert abs(geo.POUR_ROLL_STEP - fsm.HELD_YAW_STEP) < 1e-9
     assert geo.POUR_PITCH_MAX_TILT < geo.POUR_MIN_TILT, (
         "the prompt says pitch cannot reach the pour angle, so it must stay under it"
@@ -1764,25 +1779,30 @@ def test_the_prompt_puts_the_jaw_line_on_the_tilt_axis() -> None:
     assert "ROLLING the wrist" in spec.instruction
     assert "tilting it with the pitch dim" not in spec.instruction
     assert "THE SEAT" not in notes
-    assert "43-49 mm gap" in notes
     assert "hover aside, rotate" in notes
-    # The pour section names the roll, the window, and the side the mouth swings to.
+    # The pour section names the roll and the side the mouth swings to, and says how
+    # to tell that the pour is working. It quotes neither the grip window nor the
+    # stand-off distance: both were constants measured from THIS cup, and a policy
+    # that is handed the answer cannot show you it could find one.
     assert "POUR GEOMETRY (ROLL, NOT PITCH)" in notes
-    assert "bowl's CENTRE" in notes
-    assert f"{1000 * geo.MOUTH_REACH:.0f} mm to -y of the bowl's CENTRE" in notes
+    assert "OVER the bowl" in notes
+    for quoted in ("43-49", "59 mm", f"{1000 * geo.MOUTH_REACH:.0f} mm to -y"):
+        assert quoted not in notes, f"a measured constant is back in the prompt: {quoted!r}"
     # The window is quoted in radians AND degrees, and both numbers have to track the
     # constants: the start was 1.2 rad (~60 deg) until 2026-12-01, which is the angle
     # the cone starts emptying at, i.e. a first step with no margin at all.
-    assert f"{geo.POUR_YAW_START:.2f} ~ {geo.POUR_START_TILT} deg" in notes
-    assert f"{geo.POUR_YAW_END:.2f} ~ 68 deg" in notes
+    for quoted in (f"{geo.POUR_YAW_START:.2f} ~", f"{geo.POUR_YAW_END:.2f} ~", "68 deg"):
+        assert quoted not in notes, f"the roll target is back in the prompt: {quoted!r}"
     assert "1.2 ~ 60" not in notes
     assert "not drift" in notes
     # The stop condition is graded, not stylistic: the rubric wants MOST of the water
-    # in the bowl ("most visible water to reach the bowl"), so "stop as soon as parcels
-    # leave" hands the model a reason to quit one step into the roll with two parcels
-    # out of thirteen - run11's exact failure shape. The sweep has to run until a
-    # settle produces nothing.
-    assert "keep sweeping until a settle sheds nothing" in notes
+    # in the bowl, so "stop as soon as parcels leave" hands the model a reason to quit
+    # one step into the roll with two parcels out - run11's exact failure shape. The
+    # prompt now names what to LOOK at and what to do when a settle produces nothing,
+    # because a pour that never started and a pour that finished are the same still
+    # image from the wrist.
+    assert "parcels leaving the mouth into the bowl" in notes
+    assert "roll on another 0.15 rad and look again" in notes
     assert "stopping as soon as" not in notes
     for stale in (
         "grasp_pitch=+1.57",
@@ -2272,7 +2292,14 @@ def test_a_tilted_grip_keeps_the_latch() -> None:
 
     grasp_fsm = _load_grasp_fsm()
     gov = grasp_fsm.GraspGovernor(
-        echo=False, jaw_window=0.075, grip_window=0.128, slip_sag=0.03, slip_drift=0.035
+        echo=False,
+        jaw_window=0.075,
+        grip_window=0.128,
+        slip_sag=0.03,
+        slip_drift=0.035,
+        # These cases are about what the latch does when the body's pose IS
+        # available; the default is the rig that has only a gap sensor.
+        object_pose=True,
     )
     st = gov._state
     st.x, st.y, st.z, st.pitch = 0.5, 0.0, 0.22, 0.0
@@ -2305,7 +2332,14 @@ def test_a_side_grip_keeps_the_latch_without_false_slip() -> None:
     """A horizontal grasp has a lateral root offset, not a hanging vertical drop."""
     grasp_fsm = _load_grasp_fsm()
     gov = grasp_fsm.GraspGovernor(
-        echo=False, jaw_window=0.075, grip_window=0.128, slip_sag=0.03, slip_drift=0.035
+        echo=False,
+        jaw_window=0.075,
+        grip_window=0.128,
+        slip_sag=0.03,
+        slip_drift=0.035,
+        # These cases are about what the latch does when the body's pose IS
+        # available; the default is the rig that has only a gap sensor.
+        object_pose=True,
     )
     st = gov._state
     st.x, st.y, st.z, st.pitch = 0.36, 0.0, 0.077, math.pi / 2
@@ -2323,6 +2357,42 @@ def test_a_side_grip_keeps_the_latch_without_false_slip() -> None:
     gov._cube = (gov._cube[0], gov._cube[1], gov._cube[2] - 0.05, 0.0)
     gov._update_hold()
     assert st.slipping
+
+
+def test_the_latch_ignores_an_object_pose_it_was_not_granted() -> None:
+    """A gap sensor and a camera are not a motion-capture rig.
+
+    The latch used to compare the object's physics root against the wrist every
+    step, which is a strength a simulator has and a cell does not: it catches a cup
+    sliding out of the jaws that the gap would still describe as a grip. A policy
+    tuned against that signal needs one set of reflexes in here and another in the
+    lab, and nothing in the transcript would say so.
+
+    So the pose is opt-in. Without it, "no evidence it left" is not "evidence it is
+    gone" - the latch keeps the fingers' verdict, and the image carries the rest.
+    """
+    fsm = _load_grasp_fsm()
+
+    def held(**kw: Any) -> bool:
+        gov = fsm.GraspGovernor(echo=False, **kw)
+        gov.set_cube_width_mm(50.0)
+        st = gov._state
+        st.x, st.y, st.z = 0.50, 0.0, 0.30
+        st.fingers = (0.0225, -0.0225)  # 45 mm on a 50 mm cup: a plausible body grip
+        gov._cube = (0.62, 0.0, 0.10, 0.0)  # 12 cm across and 20 cm down: nowhere near
+        for _ in range(8):
+            gov._update_hold()
+        return st.holding
+
+    assert fsm.GraspGovernor(echo=False)._object_pose is False, (
+        "the default rig cannot read the object's pose, so the default must be off"
+    )
+    assert held() is True, "a gap-only rig dropped a grip over a pose it cannot see"
+    assert held(object_pose=True) is False, "with the pose granted, 12 cm off is not a grip"
+    # The pour is the task that has to survive the move to hardware, so it is the one
+    # that gives the signal up.
+    geo = _exec_runner_geometry()
+    assert geo.TASKS["pour"].governor["object_pose"] is False
 
 
 def _side_grasp_governor(grasp_fsm: Any, width_mm: float = 50.0) -> Any:
@@ -2452,7 +2522,14 @@ def test_a_slip_that_settles_stops_being_a_slip() -> None:
 
     grasp_fsm = _load_grasp_fsm()
     gov = grasp_fsm.GraspGovernor(
-        echo=False, jaw_window=0.075, grip_window=0.128, slip_sag=0.03, slip_drift=0.035
+        echo=False,
+        jaw_window=0.075,
+        grip_window=0.128,
+        slip_sag=0.03,
+        slip_drift=0.035,
+        # These cases are about what the latch does when the body's pose IS
+        # available; the default is the rig that has only a gap sensor.
+        object_pose=True,
     )
     st = gov._state
     st.x, st.y, st.z, st.pitch = 0.36, 0.0, 0.077, math.pi / 2
@@ -2600,6 +2677,25 @@ def _exec_runner_geometry() -> SimpleNamespace:
     ns: dict[str, Any] = {}
     exec(compile(ast.Module(body=body, type_ignores=[]), str(path), "exec"), ns)
     return SimpleNamespace(**ns)
+
+
+def test_the_brief_quotes_no_simulated_lag() -> None:
+    """A servo constant is not a fact about the world.
+
+    The brief used to tell the model that IK converges at ~4 cm/s, that the readback
+    lags ~1 cm so it should ask for 4.2 instead of 4.5, and to aim ~0.1 rad under the
+    grasp yaw because "asks land high". Every one of those numbers is a property of
+    THIS controller at THIS speed. On a rig that tracks its setpoint they are not
+    neutral - they are a bias, applied on purpose, in the wrong direction.
+
+    The closed loops do the compensating: the raise cap is enforced against the
+    readback, so a move that lands short simply starts the next one from there, and
+    a roll that lands short is re-asked from a fresh readback like any other target.
+    """
+    geo = _exec_runner_geometry()
+    notes = geo._base_notes(geo.TASKS["pour"])
+    for stale in ("~4.2", "4 cm/s", "lags ~1 cm", "0.1 UNDER", "aim ~0.1", "ask ~4.2"):
+        assert stale not in notes, f"a simulated lag is back in the brief: {stale!r}"
 
 
 def test_combined_notes_fit_the_agent_character_limit() -> None:
@@ -2941,3 +3037,219 @@ def test_the_layout_is_derived_from_the_spawns() -> None:
         ),
     )
     assert geo._blob_clashes(tight), "an overlapping layout must be reported, not trusted"
+
+
+# --------------------------------------------------------------------------- #
+# The footprint gates must work on a cell, not only on a simulator
+# --------------------------------------------------------------------------- #
+def _pour_eef_pose() -> Observation:
+    """One observation at run14's mid-close pose, jaws part way shut."""
+    return Observation(
+        state={"eef": [0.5485, -0.001, 0.0708, 0.095, -1.2316, 0.0], "gripper": [0.0296, -0.0296]}
+    )
+
+
+def _path_from_eef_to(target: tuple[float, ...]) -> Any:
+    start = np.array([0.5485, -0.001, 0.0708, 0.095, -1.2316, 0.0])
+    return np.linspace(start, np.array(target), 6)
+
+
+def test_the_footprint_gate_runs_without_any_pose_read() -> None:
+    """A depth camera and encoders are enough to keep the pads off the body.
+
+    The gate exists because open horizontal pads that descend onto an upright
+    vessel strike its rim and lever it over, and because pads inside the footprint
+    drag the wall up when they rise. Both questions are geometry: where the body
+    stands and how wide it is. A pose read answers them, but it is not the only
+    thing that can - a segmented depth image answers them too, and that is what a
+    cell has.
+
+    So this is the same test as the run14 one, with the pose read switched OFF and
+    the boxes handed in from perception. If it passes, the rule ports; if the gate
+    silently disappears when the probe is ``None``, then the cell is being protected
+    by a sensor it does not own.
+    """
+    grasp_fsm = _load_grasp_fsm()
+    gov = grasp_fsm.GraspGovernor(
+        echo=False, jaw_window=0.075, grip_window=0.102, slip_sag=0.03, slip_drift=0.035
+    )
+    gov.bind(None)  # a cell: nothing can read the cup's pose
+    gov.sync(_pour_eef_pose())
+    assert not gov.has_obstacles(), "a rig with no pose read and no blobs has no gate"
+
+    # One blob: the cup, 50 mm across, centred 6.5 mm ahead of the pads.
+    gov.observe_footprints([(0.555, 0.0, 0.025, 0.025)])
+    assert gov.has_obstacles()
+
+    rise = _path_from_eef_to((0.5485, -0.001, 0.113, 0.095, -1.2316, 0.0))
+    msg = gov.pre_check(rise)
+    assert msg is not None, "a 4 cm rise through the body was allowed without a pose read"
+    assert "RAISES" in msg and "nothing is between the pads yet" in msg
+
+    opened = rise.copy()
+    opened[:, 5] = 1.0
+    msg_open = gov.pre_check(opened)
+    assert msg_open is not None and "scrape the rim" in msg_open
+
+    # And the way out stays legal: level, outward, at grip height.
+    out = _path_from_eef_to((0.42, -0.001, 0.0708, 0.095, -1.2316, 0.0))
+    assert gov.pre_check(out) is None, "the retreat out of the footprint was refused"
+
+
+def test_perceived_boxes_beat_a_stale_pose_read() -> None:
+    """When both sources exist, the boxes decide - they are the one a cell has.
+
+    A governor that consulted the pose first would pass every cell test on the
+    strength of a simulator's answer, and the two paths would then diverge exactly
+    where it matters: at the point where the arm has moved and the pose read has
+    not been re-derived. Here the pose read says the body is a metre away and the
+    boxes say it is under the pads; the box is right.
+    """
+    grasp_fsm = _load_grasp_fsm()
+    gov = grasp_fsm.GraspGovernor(
+        echo=False, jaw_window=0.075, grip_window=0.102, slip_sag=0.03, slip_drift=0.035
+    )
+    gov.bind(lambda: (0.10, 0.90, 0.02, 0.0))  # nowhere near the hand
+    gov.set_cube_width_mm(50.0)
+    gov.sync(_pour_eef_pose())
+
+    # Without boxes this pose read does not cover the pads, so nothing is refused.
+    rise = _path_from_eef_to((0.5485, -0.001, 0.113, 0.095, -1.2316, 0.0))
+    assert gov.pre_check(rise) is None
+
+    gov.observe_footprints([(0.555, 0.0, 0.025, 0.025)])
+    assert gov.pre_check(rise) is not None, "the perceived body was ignored in favour of a pose"
+
+
+def test_a_footprint_box_covers_what_one_view_cannot_see() -> None:
+    """The box is axis-aligned on purpose, and this is why.
+
+    A single depth view sees the near half of a round body, so its centroid sits
+    toward the camera and a radius built on that centroid would be short on the far
+    side by exactly the hidden half. The bounding box spans the silhouette, so the
+    gate is symmetric about the body even when the centroid is not.
+
+    The pads sit 8 mm off-axis here - inside the box, and outside a disc drawn on
+    the visible-surface centroid.
+    """
+    grasp_fsm = _load_grasp_fsm()
+    gov = grasp_fsm.GraspGovernor(
+        echo=False, jaw_window=0.075, grip_window=0.102, slip_sag=0.03, slip_drift=0.035
+    )
+    gov.bind(None)
+    # Centroid pulled 4 mm toward -x (the camera side); the body spans 50 mm in x.
+    gov.observe_footprints([(0.547, 0.0, 0.025, 0.025)])
+    gov.sync(_pour_eef_pose())
+    assert gov._footprint_at(0.5595, 0.0) is not None, "the far side of the body lost its gate"
+    assert gov._footprint_at(0.60, 0.0) is None, "the gate grew past the body's own box"
+
+
+def _exec_general_embodiment() -> Any:
+    """Exec the runner's ``GeneralEmbodiment`` against a stub base.
+
+    The real module imports the agent plugin and the Isaac scene, neither of which
+    is installed here, so the class body is lifted out by name and given a base
+    that records what it was asked for.
+    """
+    tree = ast.parse((_SCRIPTS / "run_general_task.py").read_text())
+    cls = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "GeneralEmbodiment"
+    )
+
+    class _Governor:
+        floor_z = 0.0
+        state = SimpleNamespace(x=0.5485, y=-0.001)
+
+        def __init__(self) -> None:
+            self.width_mm: float | None = None
+            self.footprints: list[Any] = []
+
+        def set_cube_width_mm(self, width_mm: float) -> None:
+            self.width_mm = float(width_mm)
+
+        def observe_footprints(self, boxes: Any) -> None:
+            self.footprints = list(boxes)
+
+        def gap_mm(self) -> float:
+            return 50.0
+
+    class _Base:
+        def __init__(self) -> None:
+            self.governor = _Governor()
+            self.last_blobs: list[Any] = []
+            self.last_cube_estimate: Any = None
+            self.fallback_calls = 0
+
+        def _sync_measured_width(self) -> None:
+            self.fallback_calls += 1
+
+    namespace: dict[str, Any] = {"GovernedEmbodiment": _Base, "math": math, "float": float}
+    exec(compile(ast.Module(body=[cls], type_ignores=[]), "<runner>", "exec"), namespace)
+    return namespace["GeneralEmbodiment"]
+
+
+def _blob(x: float, y: float, *, size: float = 0.050, bottom_z: float = 0.0) -> Any:
+    return SimpleNamespace(
+        object=SimpleNamespace(x=x, y=y, size_x=size, size_y=size, size_z=0.120, bottom_z=bottom_z)
+    )
+
+
+def test_the_width_gauge_reads_the_blob_in_the_jaws_not_the_target_label() -> None:
+    """Selecting WHICH blob is the last privileged thing this measurement needed.
+
+    The span itself always came from depth, which a cell can do. The selection came
+    from the target's true pose, which it cannot - so the one number the latch uses
+    to tell a body grip from air was, on hardware, whichever blob happened to lie
+    nearest a pose nobody could read.
+
+    Nearest-to-the-wrist is the same question answered with a quantity the cell
+    reports. Here the receiver sits nearer the cup's true pose and the cup sits in
+    the pads: the gauge must follow the pads.
+    """
+    cls = _exec_general_embodiment()
+    emb = cls()
+    emb.last_blobs = [
+        _blob(0.60, 0.0, size=0.180),  # the bowl, nearer the old label position
+        _blob(0.549, -0.001, size=0.050),  # the cup, between the pads
+    ]
+    emb._sync_measured_width()
+    assert emb.governor.width_mm == 50.0
+    assert emb.fallback_calls == 0, "the pose-based fallback was used while a blob was in the jaws"
+
+
+def test_the_hand_does_not_become_the_width() -> None:
+    """The arm is in frame, floating - it must not be measured as the body.
+
+    Depth foreground has no idea what a hand is. The pads hang above the table and
+    the table's props sit on it, so a body-height cut separates them without a
+    classifier: everything the pads can rake through is resting on the bench.
+    """
+    cls = _exec_general_embodiment()
+    emb = cls()
+    emb.last_blobs = [
+        _blob(0.5485, -0.001, size=0.090, bottom_z=0.075),  # the hand, in the jaws' own spot
+        _blob(0.549, -0.001, size=0.050),  # the cup on the table
+    ]
+    emb._sync_measured_width()
+    assert emb.governor.width_mm == 50.0, "the hand's own silhouette was measured as the body"
+
+
+def test_the_footprint_boxes_are_grounded_bodies_only() -> None:
+    """Same cut for the safety boxes, plus a size floor for the parcels.
+
+    A 5 mm parcel is scenery: the pads cannot rake it over, and a footprint that
+    fired on all 34 of them would refuse a legal descent anywhere near the bowl.
+    """
+    cls = _exec_general_embodiment()
+    emb = cls()
+    emb.last_blobs = [
+        _blob(0.555, 0.0, size=0.050),  # the cup
+        _blob(0.700, 0.0, size=0.005),  # a parcel
+        _blob(0.5485, -0.001, size=0.090, bottom_z=0.080),  # the hand
+    ]
+    emb._sync_footprints()
+    assert len(emb.governor.footprints) == 1
+    _x, _y, hx, _hy = emb.governor.footprints[0]
+    assert abs(_x - 0.555) < 1e-9 and abs(hx - 0.025) < 1e-9

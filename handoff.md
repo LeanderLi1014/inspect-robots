@@ -3579,3 +3579,159 @@ step 560 gap 42.9 -> step 691 gap 42.4（130+ 步纹丝不动：抬起、搬运�
 插件 `pytest` **213 passed**（新增 3 条：弦长序列不 arm、插入补插、两次补插后拒绝；
 改 6 条：`_seat` 辅助函数，因为 arm 现在需要 gap 停住而不是单帧合适）。
 `ruff check` + `ruff format --check` 干净。changelog：`changelog.d/+pour-chord-grip.fixed.md`。
+
+## 第三十八次：把"答案"从题面拿掉——可观察判据、删仿真滞后补偿、latch 不再吃真值（12-02 17:35，已改代码，**未跑仿真**）
+
+### 一、起因：指令把答案交给了模型
+
+用户问"提示词有没有泄露关键数据、导致真机翻车"。逐条核对来源后确认：**有，而且是三类**。
+最要命的一条不是"读到了真值"，而是**把本该公司观察的东西写成了数字**：抓成功 = gap 落在
+43-49 mm、倒空 = yaw 到 1.35 rad（64°）、腕在碗心 -y 50 mm。模型照着数字走就能"通过"，
+但它从来没被问过"你会不会看"。
+
+### 二、提示词：数字换成判据
+
+| 原来 | 现在 |
+|---|---|
+| `a body grip settles at a 43-49 mm gap` | 靠**动作**判：手不动时 gap 必须停止变化，且杯子要**跟着手起来**；"不跟你动就是没夹住" |
+| `1.35 ~ 64 deg, 1.50 ~ 68 deg` | 靠**看见**判：珠子离开杯口落进碗；一个 settle 没掉东西时**再滚 0.15 rad 看一眼**（"没开始"和"倒完了"是同一张静止画面） |
+| `park the wrist 50 mm to -y of the bowl's CENTRE` | "把**杯口**放到碗上方"，位置由图像回答 |
+| `z 0.15 is the footprint floor` | **保留**（这是治理器的硬门限，本来就该知道） |
+
+`POUR_YAW_START/END`、`MOUTH_REACH` 常量**保留**，但降级为"参考窗口 + 安全边界 + 给测试
+证明可达成"，注释里写明不再进提示词。
+
+### 三、仿真滞后补偿：全删，理由不是"不优雅"而是"方向错"
+
+- `ask ~4.2` 而不是 4.5：抬升门限本来就**相对 readback** 判（`z_end - state.z > MAX_RAISE`），
+  发 4.5 不会被拒；短了下一段从落点续。补偿是白加的。
+- `aim ~0.1 UNDER the grasp yaw`：这是为 IK 欠转打的补丁。**上一轮把 `_EEF_MAX_STEP` 的 yaw
+  步宽 0.05→0.0125 之后，0.25 rad 的转弯兑现率从 ~48% 升到 95%+，这个补丁已经没有对应的问题**。
+  留着反而让真机（不过冲）每次都故意歪 5.7° 放杯。
+- `IK converges ~4 cm/s`：换成定性的"命令返回不等于走完，sleep 后看**稳定下来的** readback，
+  别重复同一个目标"。
+
+提示词总长从 8899 压回 **8185/8192**（新增判据 + 删数字后仍超，靠压缩 SERVO_GRASP/SET_ROI/
+BINDING/CLOSE 几个冗余段补回）。
+
+### 四、latch 不再吃真值（`object_pose`，默认 False）
+
+- `GraspGovernor(object_pose=False)`：`_cube_in_jaw()` 直接返回 True（"没有它跑了的证据"≠
+  "它跑了的证据"），`_track_slip()` 保持安静——不拿同一个腕子算出"物体相对腕在动"。
+- **删掉 `2000 * root_z` 宽度兜底**：对这只杯子读 4.6 mm（代码注释自己承认 meaningless），
+  却让 gap 门拿 47 mm 的握距去比"4.6 mm 的物体"。现在没测量就报"不知道"。
+- `GovernedEmbodiment(object_pose=True)` 默认保留（它**就是**仿真适配器），pour 任务在
+  `TASKS["pour"].governor` 里**显式关掉**。
+- **仍然读真值的残留（已写进 changelog，未解决）**：`pre_check` 的 footprint 规则用物体**位置**
+  判"开爪下降会不会撞翻杯子"。position 得换成感知来的（RGB-D centroid），否则真机上这条安全门
+  失效。目前它是**保守方向**（宁可多拒），风险可控，但它**还没移植**。
+- 另有一处同类问题未动：`GeneralEmbodiment._sync_measured_width()` 用**真值位置**挑最近的 blob
+  来量宽度（注释自称 privileged target pose）。量宽度本身真机能做，但"挑哪个 blob"应该由
+  感知自己决定。
+
+### 五、测试与质量门
+
+- 新增：`test_no_width_is_invented_before_a_span_is_measured`（替代原来那个断言 40.6 mm 的
+  spawn-height 测试）、`test_the_latch_ignores_an_object_pose_it_was_not_granted`（含"pour 任务
+  确实关掉了"）、`test_the_brief_quotes_no_simulated_lag`。
+- 反转：两处原本断言"提示词**必须**包含 43-49 / 1.35~64 / 50 mm"的测试，改为断言**不得包含**。
+- 显式开真值：3 条滑移/latch 测试加 `object_pose=True`（它们测的就是有物体位姿时的行为）。
+- 插件 **216 passed**，`ruff check` + `format` 干净，提示词 8185/8192。
+
+### 六、下一步（按风险排序）
+
+1. **跑一次 pour 验证**：重点看两件事——(a) 没有 43-49 的窗，latch 还 arm 不 arm（现在靠
+   gap 停住 + 匹配体宽）；(b) 没有 1.35 的目标，模型会不会自己滚到溢出角并**看出来**该停。
+   最可能的失败形状是"滚过头"（yaw 顶到 1.65 还在滚）或"滚不够"（看不到珠子出杯口就停）。
+2. `pre_check` 的 footprint 改用感知位置，否则"仿真过≠真机过"还剩这一条。
+3. 8 颗珠子仍在桌面（倒水高度/落点），与本轮无关。
+
+## 第三十九次：footprint 门和宽度标尺改用感知（12-02 17:45，已改代码，**未跑仿真**）
+
+第三十八节留下的两条"仍然读真值"的残留，本轮清掉了。核心不是"换传感器"，而是**这两件事
+本来就不需要位姿**——需要的是"物体站在哪、有多宽"，而这两个数从分割后的深度图就能得到。
+
+### 一、footprint 门：从真值位置改成感知 bbox
+
+- `GraspGovernor.observe_footprints(boxes)` 接 `(x, y, half_x, half_y)`；`_footprint_at(x, y)`
+  判定时**先查 boxes，再退到真值位置**。pour 场景每帧都喂，所以那条路径**不再碰真值**。
+- **为什么用矩形而不是圆**：单视角只看得见圆柱的近侧半边，可见表面质心会**朝相机偏**几毫米；
+  以它为心画半径，远侧就短了"看不见的那一半"。bbox 覆盖整个轮廓，对称。测试
+  `test_a_footprint_box_covers_what_one_view_cannot_see` 就是钉这个：质心偏 4 mm 时，
+  离轴 8 mm 的位姿仍在框内、已在该圆外。
+- 半径语义没变（`半宽 + FOOTPRINT_PAD_MARGIN(20 mm)`），所以 run14 的"抬升被拒"行为不变，
+  只是判据来源换了。`test_the_footprint_gate_runs_without_any_pose_read` 用 `bind(None)`
+  复现 run14 的 4 cm 抬升 → 仍拒、报错文本仍是"nothing is between the pads yet"。
+- **两个残留判据的分工**：`_footprint_at` 优先感知，真值只是"前景为空"时的兜底；真机上
+  `probe is None`，兜底天然是死的（不是靠纪律）。**仍然读真值的地方**：`sync()` 里 `_cube`
+  还会读（`_grip_offsets`/滑移用），但它只影响 `object_pose=True` 的 latch 判据，pour 已关。
+
+### 二、宽度标尺：从"离真值最近"改成"离腕最近"
+
+- `GeneralEmbodiment._sync_measured_width()` 现在按 `governor.state.x/y`（腕读数，编码器给的）
+  挑 blob，不再 `read_target_cube()`。宽度 span 一直来自深度，**只有"挑哪个 blob"用了答案键**。
+- **两道过滤器**，都是深度能查的：
+  - `bottom_z <= floor + 40 mm`：桌上物体才可能被指垫铲倒；这条同时把**爪子自己的剪影**
+    排除掉（它悬空），否则最近 blob 永远是手，宽度会变成 90 mm。
+  - `max(size_x, size_y) >= 20 mm`：5 mm 珠子是场景，不是障碍。footprint 也用同一道门
+    （34 颗珠子都开 footprint 会把合法下降也拒掉）。
+  - 另加 gap 窗口 `gap-20 <= span <= gap+12 mm`（窄侧松、宽侧紧：弦抓读数偏窄，邻珠子偏宽）。
+- 测试：`test_the_width_gauge_reads_the_blob_in_the_jaws_not_the_target_label`（碗离旧标签位置
+  更近、杯子在两指之间 → 必须取杯子）、`test_the_hand_does_not_become_the_width`、
+  `test_the_footprint_boxes_are_grounded_bodies_only`。
+- 这三个测试**真的执行** `GeneralEmbodiment` 的类体：`ast` 摘出类节点，注入一个 stub 基类
+  `exec`（runner 顶部 import 了 agent 插件和 Isaac 场景，装不上）。这是本次新加的测试手法，
+  以后测 runner 里的类都可以用。
+
+### 三、无门要说出来
+
+`sync()` 里：`object_pose=False` 且 `_footprints` 为空时，`_say()` 一次
+"the two gates that keep the pads off a body are not armed"。走 human log（不进 prompt），
+因为"没有安全门"和"没有障碍"是两件事，不该让后者从"没有拒绝"里被推断出来。
+
+### 四、质量门
+
+插件 **222 passed**（+6），`ruff check` + `format` 干净。changelog：
+`+grasp-perceived-footprints.fixed.md`。
+
+### 五、下一步
+
+1. **仍然没跑仿真**（第三十八节的改动 + 本轮改动都还没在 sim 里验证）。建议一次跑同时看三件：
+   latch 还 arm 不 arm、模型滚到哪停、footprint 门在感知 bbox 下是否误拒 servo 的合法相序。
+2. **`_sync_measured_width` 的兜底仍不理想**：blobs 为空时退到 `last_cube_estimate.height_m`，
+   对杯子那是**杯口直径 40 mm**（不是侧抓体宽 50 mm），会让 gap 42 被读成"比体宽宽 2 mm"。
+   现在只在感知丢失时才发生，但真机丢帧时会误拒好抓——该改成"没有 span 就报不知道"。
+3. 8 颗珠子仍在桌面（倒水高度/落点），与上述无关。
+
+## 第四十次：把 38–39 节提交出去，顺手查清了全量测试里那两条偶发失败（12-03 09:45，**无代码改动**）
+
+这一节没有改行为，只是提交 + 把"全量测试到底绿不绿"这件事查清楚，免得下一个人把两条
+排序依赖的失败当成自己改出来的。
+
+### 一、提交内容
+
+第 38 节（可观察判据、删仿真滞后补偿、latch 不再吃真值）和第 39 节（footprint 门与宽度
+标尺改用感知）的代码，加上三个 changelog 片段，一并提交到 `pour_cup`。
+
+### 二、全量测试：2654 passed，2 条排序依赖失败
+
+`pytest -q` 全量报 2 条失败，但**两条单跑都过**：
+
+- `tests/test_frames.py::test_actual_filesystem_length_error_has_no_legacy_retry`
+  期望超长文件名抛 `ENAMETOOLONG`(36)，实际拿到 `PermissionError(EPERM, 1)`。这个仓库在
+  `/media/li/1`（ntfs-3g 挂载）上，ntfs-3g 对超长名字回 EPERM 而不是 ENAMETOOLONG；
+  全量跑时 `tmp_path` 落到那块盘上，单跑落在 `/tmp`（ext4）就正常。
+- `tests/test_chatwire.py::test_requests_that_can_never_be_sent_are_plain_config_errors[http://a..b/...]`
+  解析 `a..b` 那个域名，单跑过、全量里被沙箱网络拦截改写了异常类型。
+
+**定位**：`tests + plugins/inspect-robots-isaacsim` 全绿（2848 passed），
+`tests + plugins/inspect-robots-grasping` 复现这 2 条 → 触发顺序来自 grasping 插件的测试，
+与本次提交的文件无关。这是测试隔离问题，不是回归；要修的话是给 `tests/test_frames.py`
+那条在 tmpdir 上做 capability 探测（拿不到 ENAMETOOLONG 就 skip），而不是改断言。
+
+### 三、质量门
+
+- `pytest -q tests plugins/inspect-robots-isaacsim`：**2848 passed**，6 skipped（rerun 未装）。
+- `ruff check` / `ruff format --check`：干净，222 files already formatted。
+- 推送走 SSH over 443（github.com:22 在本机被中间网络阻断）。
+

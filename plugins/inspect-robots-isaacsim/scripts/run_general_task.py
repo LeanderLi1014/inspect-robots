@@ -72,19 +72,76 @@ class _CliVerdict:
 class GeneralEmbodiment(GovernedEmbodiment):
     """Governed Isaac embodiment with target-specific tactile blob binding."""
 
+    def _sync_footprints(self) -> None:
+        """Give the footprint gates every foreground blob, grounded on the table.
+
+        Two filters, both from things the cell can measure:
+
+        * ``bottom_z`` near the table - the pads and the arm hang in the air, so
+          without this the nearest "obstacle" to the wrist would usually be the
+          hand itself, and the gate would refuse every descent on its own account.
+        * a plausible body size - a 5 mm parcel is scenery, not something the pads
+          can rake through and topple.
+
+        An empty result is handed over as-is rather than papered over: "the
+        foreground is empty" is information, and the governor falls back to the
+        pose read (which a cell does not have, so it gets no gate and says so).
+        """
+        boxes = []
+        for blob in self.last_blobs:
+            body = blob.object
+            if float(body.bottom_z) > self.governor.floor_z + 0.04:
+                continue
+            if max(float(body.size_x), float(body.size_y)) < 0.020:
+                continue
+            boxes.append(
+                (
+                    float(body.x),
+                    float(body.y),
+                    0.5 * float(body.size_x),
+                    0.5 * float(body.size_y),
+                )
+            )
+        self.governor.observe_footprints(boxes)
+
     def _sync_measured_width(self) -> None:
-        """Feed the width gauge from the blob nearest the privileged target pose."""
+        """Feed the width gauge from the blob the PADS are on, not the target pose.
+
+        The width is only ever asked one question - "is this gap the body, or air" -
+        so the blob it comes from has to be the one in the jaws. Selecting it by the
+        wrist's own position answers exactly that, with a quantity the cell reports:
+        the cup is where the hand is, and the parcels are not.
+
+        The previous version selected by the privileged target pose, which is the
+        one part of this measurement a real cell cannot do - the depth span itself
+        ports fine. Selecting by "nearest blob to the wrist" ports the whole thing.
+        The table-height filter keeps the hand's own silhouette out of the candidate
+        list when the camera sees it.
+        """
         blobs = self.last_blobs
-        pose = None
-        try:
-            pose = self.read_target_cube()
-        except Exception:
-            pose = None
-        if not blobs or pose is None:
+        eef = self.governor.state
+        best = None
+        best_d = 0.120  # beyond this the hand is not on anything
+        for blob in blobs:
+            body = blob.object
+            if float(body.bottom_z) > self.governor.floor_z + 0.04:
+                continue
+            span = max(float(body.size_x), float(body.size_y))
+            if span < 0.020:
+                continue
+            gap = self.governor.gap_mm()
+            # A body in the pads spans about the gap. Leave the window open on the
+            # narrow side (a chord grip reads narrow) but tight on the wide side,
+            # so a neighbouring parcel cannot be mistaken for the grip.
+            if gap is not None and not (gap - 20.0 <= 1000.0 * span <= gap + 12.0):
+                continue
+            dist = math.hypot(float(body.x) - float(eef.x), float(body.y) - float(eef.y))
+            if dist < best_d:
+                best, best_d = body, dist
+        if best is None:
             super()._sync_measured_width()
             return
-        best = min(blobs, key=lambda b: math.hypot(b.object.x - pose[0], b.object.y - pose[1]))
-        self.governor.set_cube_width_mm(1000.0 * float(best.object.size_y))
+        self.governor.set_cube_width_mm(1000.0 * float(best.size_y))
 
 
 def main() -> None:

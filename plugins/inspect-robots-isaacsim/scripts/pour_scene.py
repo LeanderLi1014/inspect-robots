@@ -147,8 +147,11 @@ SIDE_HELD_ROOT_DROP = 0.072
 # Held upright by its body, the mouth rides this far above the pad plane, and the
 # roll sweeps it through that radius: with the grasp pitch held, a yaw of t lays the
 # cup over by about t and puts the mouth ``this radius * sin(t)`` toward +y of the
-# wrist. Over the pour window that is a 3 mm band, so one wrist spot covers it - and
-# the wrist belongs that far -y of the bowl's centre.
+# wrist. Over the pour window that is a 3 mm band, so ONE wrist spot covers the whole
+# pour. The brief no longer turns that into "park the wrist 50 mm to -y of the bowl's
+# centre": 50 mm is this cup at this grip height, and a number like that is right up
+# until the vessel changes. It now says to put the MOUTH over the bowl and lets the
+# image answer where the wrist goes.
 MOUTH_REACH = round(CUP_RIM_Z - SIDE_GRIP_Z, 4)
 POUR_Z = 0.22
 # The bowl's authored cavity, mirrored from ``general_assets.make_bowl`` (the same
@@ -180,6 +183,14 @@ BOWL_R_RIM = round(BOWL_R_OUT - BOWL_WALL, 6)
 #: two reaches, gained zero, and left 9 of 13 parcels in the cup. With the grasp
 #: pitch held, the ROLL lays the cup over about one-for-one, and a positive yaw
 #: lays it toward +y, so that is the axis the notes send the model down.
+# The pour window: what a roll sweep has to reach to empty THIS cup (64..68 deg of
+# tilt), and what the governor will allow (1.65 rad). It is a reference for the
+# tests and a bound for the pre-check - NOT a target, and deliberately not quoted
+# to the model any more. "Sweep to 1.35 rad" hands a policy the answer; the brief
+# now says to watch the parcels leave the mouth and to take one more step when a
+# settle produces nothing, which is a question about what it can see. The numbers
+# stay here so the tests can still prove the window is reachable, has slack at both
+# ends, and never asks for a yaw the pre-check refuses.
 POUR_YAW_START = 1.35  # cup tilt ~64 deg: the first step clears what the cone needs
 POUR_YAW_END = 1.5  # cup tilt ~68 deg: a full pour, still inside the yaw bound
 POUR_ROLL_STEP = 0.25  # == grasp_fsm.HELD_YAW_STEP, the governor's held-turn cap
@@ -195,38 +206,41 @@ POUR_NOTES = (
     "the cup's extent - do not aim either yourself. It stages the approach: hover "
     "aside, rotate, lower to a checkpoint, then finish beside the body and close. "
     "Never descend upright onto the rim.\n"
-    "THE GRASP RUNS ITSELF: a side grasp plays in phases - hover, lower, descend, "
-    "insert, close - each starting from a measurement of the wrist, not from your "
-    "numbers. Every phase reports itself. The CLOSE report means the jaws were TOLD "
-    "to shut, not that the cup is in them: the command is held a beat so the pads can "
-    "travel the last few mm. Do NOT send your own close, and do NOT lift on that "
-    "report - lift only once the sensor line reads HELD. A phase that refuses says "
-    "why, and the hand may have brushed the cup on the way - re-read it before "
-    "retrying, and do not repeat the same descent from the same posture.\n"
-    "CONTACT: a body grip settles at a 43-49 mm gap AT THE CLOSE; the gap creeps "
-    "narrower as the cup seats, so read it there, not mid-pour. "
-    "SEATING (wider than the cup, e.g. 59 mm) = pads still closing or on its rim: hold "
-    "still, re-read, and a raise is refused. At the close a gap under 40 mm is one "
-    "wall or air.\n"
+    "THE GRASP RUNS ITSELF: a side grasp plays hover, lower, descend, insert, close "
+    "- each from a measurement of the wrist, not from your numbers. Every phase "
+    "reports itself. CLOSE means the jaws were TOLD to shut, not that the cup is in "
+    "them: the command is held a beat so the pads can travel the last few mm. Send no "
+    "close of your own, and do NOT lift on that report - lift only once the sensor "
+    "reads HELD. A phase that refuses says why; re-read before retrying, and do not "
+    "repeat the same descent from the same posture.\n"
+    "CONTACT: judge a grip by MOTION, not by a number. The gap has to STOP changing "
+    "while the hand holds still, and the cup has to come up WHEN the hand does - if it "
+    "does not move with you, it is not in the jaws. A gap still travelling is the pads "
+    "closing; one that settles and stays is the body. SEATING (wider than the cup) "
+    "means they are still closing or perched on its rim: hold still, re-read; a raise "
+    "is refused. A gap far NARROWER than the cup is one wall or air.\n"
     "LIFT: keep the grasp tilt (its report names it; state[eef] reads it back) and "
-    "raise in small stages until the cup is clear of the table, reading the sensor "
-    "between. A stable gap means the water is sloshing, not that the cup is lost.\n"
-    "POUR GEOMETRY (ROLL, NOT PITCH): loaded, PITCH has almost no travel - it sits "
-    f"near -0.5 rad (j5 at its limit) and lays the cup over only ~{POUR_PITCH_MAX_TILT} "
-    f"deg, short of the ~{POUR_MIN_TILT} deg the mouth needs. The ROLL does: leave "
-    "pitch at the grasp tilt and sweep the YAW, which lays the cup over by about the "
-    f"radians you ask ({POUR_YAW_START:.2f} ~ {POUR_START_TILT} deg, {POUR_YAW_END:.2f} ~ "
-    "68 deg), and a POSITIVE yaw lays it toward +y. So the mouth ends +y of the pads: "
-    f"park the wrist {1000 * MOUTH_REACH:.0f} mm to -y of the bowl's CENTRE, x level "
-    "with it, and pour LOW - z 0.15 is the footprint floor - so parcels drop in rather "
-    f"than bounce out. Sweep yaw POSITIVE in <= {POUR_ROLL_STEP:.2f} rad steps, "
-    "settling between, keep sweeping until a settle sheds nothing; keep the swing, so "
-    "aim a few cm further -y. Do NOT unroll WHILE POURING: 0.3-0.8 "
-    "rad IS the tilt you came for, not drift.\n"
+    "raise in small stages until the cup clears the table, reading the sensor between "
+    "and checking near_rgb that it is still between the pads - the gap cannot see a "
+    "cup sliding out sideways. A stable gap means the water is sloshing, not that the "
+    "cup is safe.\n"
+    "POUR GEOMETRY (ROLL, NOT PITCH): loaded, PITCH has almost no travel - a joint "
+    f"limit stops it near -0.5 rad, about {POUR_PITCH_MAX_TILT} deg, short of the "
+    "angle that makes the mouth the lowest point. The ROLL does: leave pitch at the "
+    "grasp tilt and sweep the YAW, which lays the cup over by about the radians you "
+    "ask, toward +y. So the mouth ends +y of the pads: park the wrist so the mouth "
+    "arrives OVER the bowl, x level with its centre and a little -y of it, and pour "
+    "LOW - z 0.15 is the footprint floor - so parcels drop in rather than bounce out. "
+    f"Sweep yaw POSITIVE in <= {POUR_ROLL_STEP:.2f} rad steps, settling between, and "
+    "stop on what you SEE: parcels leaving the mouth into the bowl. A pour that never "
+    "started looks like one that finished, so when a settle sheds nothing, roll on "
+    "another 0.15 rad and look again. Do NOT unroll WHILE POURING: the tilt you have "
+    "is the tilt you asked for, not drift.\n"
     "SET DOWN: roll the yaw back to the grasp value AT HEIGHT in <= 0.25 steps - an "
     "OPEN is refused over 0.25 rad off (run13's rim landing) - travel "
     "BESIDE the bowl (the wrist is refused below z=0.15 there), descend to the grasp "
-    "height, aim ~0.1 UNDER the grasp yaw (asks land high at this pitch), then open.\n"
+    "height, re-read the yaw against the grasp value, then open. Do not "
+    "pre-compensate: send the pose you want and let the readback settle.\n"
     "WATER: ~34 loose 5 mm blue balls in the cup's cone, never grasp one.\n"
 )
 
@@ -285,6 +299,14 @@ TASKS: dict[str, TaskSpec] = {
             "close_max_z": round(SIDE_GRIP_Z + 0.015, 3),
             "close_in_place_max_z": round(SIDE_GRIP_Z + 0.02, 3),
             "release_max_z": round(SIDE_GRIP_Z + 0.03, 3),
+            # Off, deliberately. The simulator can read this cup's pose straight out
+            # of the physics scene, and a latch that uses it catches a cup sliding
+            # out of the jaws that the finger gap still describes as a grip - which
+            # sounds like a feature until the same policy meets a cell that has a
+            # gap sensor and a camera and nothing else. The pour is the demo that
+            # has to survive that move, so it gives up the privileged signal here
+            # and finds out now whether the fingers and the image are enough.
+            "object_pose": False,
         },
         notes_extra=POUR_NOTES,
     ),
@@ -572,74 +594,68 @@ def _base_notes(spec: TaskSpec) -> str:
         "from the numbers the sensing lines report and the images - nothing "
         "else tells you where anything is.\n"
         "OBJECT READOUT: every observation enumerates the foreground blobs - one "
-        "`object[i]:` line per blob (largest first), each with its `handle[i]:` "
+        "`object[i]:` line per blob (largest first), each with a `handle[i]:` "
         "sub-line: centroid x/y/z and bbox size in the base frame (RGB-D derived), "
-        "all within the current search window (see SET_ROI).\n"
-        "BINDING (the target is YOUR choice, never the perception's): bind the "
-        "instruction's words to the blobs - shape/colour words to what "
-        "base_rgb shows, spatial words to centroid x/y (down in the image = "
-        "larger x, right = larger y). Do every comparison, subtraction and tool "
-        "call against ONE blob's own lines - never mix blobs.\n"
+        "within the current search window (see SET_ROI).\n"
+        "BINDING (the target is YOUR choice, not the perception's): match the "
+        "instruction's words to the blobs - shape/colour to what base_rgb shows, "
+        "spatial words to centroid x/y (down in the image = larger x, right = larger "
+        "y). Do every comparison and tool call against ONE blob's lines.\n"
         "SERVO_GRASP TOOL (your aligner): servo_grasp(note=..., blob=<i>, "
-        'approach="side" or "top") perceives blob i from RGB-D and returns '
-        "absolute waypoints onto its body. 'side' grips a tall object by its body from "
-        "the arm side and keeps it upright, choosing the tilt and grip height from the "
-        "object's extent itself - compute neither. 'top' descends onto the object from "
-        "above. Call it while the arm is still clear of the objects - once the hand "
-        "looms over them the depth foreground sees the arm. After it plays, compare "
-        "state[eef] with the point its report names.\n"
-        "SET_ROI TOOL (your view framer): set_roi(x_min, x_max, y_min, y_max, "
-        "note) moves the depth search window (base-frame metres, clamped by "
-        "code to the reachable workspace); re-read the object lines after. A "
-        "window that CUTS through an object deletes part of its surface, so its "
-        "centroid slides toward the window's interior and the line gains a `cut:` "
-        "sub-line saying so: never aim at a cut centroid - leave every graspable "
-        "blob its own half width of margin on all four sides.\n"
-        "DEGRADE: `no protrusion detected` or absent handle lines are fine - this "
-        "task grips bodies. An object line saying NOT DETECTED means the "
-        "foreground is polluted (usually the arm): re-check with an image.\n"
+        'approach="side" or "top") perceives blob i from RGB-D and returns absolute '
+        "waypoints onto its body. 'side' grips a tall object by the body from the arm "
+        "side, keeping it upright, and picks the tilt and grip height from the "
+        "object's extent - compute neither. 'top' descends from above. Call it while "
+        "the arm is clear of the objects. After it plays, compare state[eef] with the "
+        "point its report names.\n"
+        "SET_ROI TOOL (your view framer): set_roi(x_min, x_max, y_min, y_max, note) "
+        "moves the depth search window (base-frame metres, clamped to the reachable "
+        "workspace); re-read the object lines after. A window that CUTS an object "
+        "deletes part of its surface, sliding its centroid inward, and the line gains "
+        "a `cut:` sub-line: never aim at a cut centroid - leave each graspable blob "
+        "half a width of margin on all four sides.\n"
+        "DEGRADE: `no protrusion detected` or absent handle lines are fine - this task "
+        "grips bodies. NOT DETECTED means the foreground is polluted (usually the "
+        "arm): re-check with an image.\n"
         "GRIPPER: state[eef]'s grip number is "
         "your LAST COMMAND, not the measured opening (pads on an object never "
         "reach 0.0); read the real gap from the grasp sensor line.\n"
         "GRASP SENSOR: every observation carries a `grasp sensor:` line - HELD "
-        "/ SLIPPING / NOTHING HELD with the finger gap in mm. Trust the gap "
-        "over the flag flicker. Do NOT re-open/re-close the gripper to "
-        "'re-check' (each cycle costs ~80 steps).\n"
+        "/ SLIPPING / NOTHING HELD with the finger gap in mm. Trust the gap over the "
+        "flag flicker, and do not re-open/re-close to re-check (~80 steps each).\n"
         "GOVERNOR (enforced in code; a refusal costs nothing and states why): "
         f"close only at z <= {close_z} - or in place, a gripper-only move with no "
         "x/y/z target at the grasp height the notes give; "
-        "raises while held cap ~4.5 cm per move "
-        f"vs the READBACK (lags ~1 cm - ask ~4.2); OPEN refused above "
+        "raises while held are capped per move against the READBACK, so ask for the "
+        "cap and let the next move start from where the last one landed "
+        f"(a single ask is not a promise); OPEN refused above "
         f"z {open_z} while HELD - set it down first; yaw turns <= 0.25 rad per held "
         "move (the wrist rolls) and at hover only when empty; PITCH "
         "changes only at a MEASURED z >= "
         "0.20 while holding - give z in the same move so a stage never sags the "
         "next one under it; an empty wrist may right itself in free space.\n"
-        "MOTION & LAG: IK converges ~4 cm/s: after a move > ~2 cm, sleep(1.0), "
-        "judge the settled readback, and never repeat the target.\n"
+        "MOTION: a move is not finished when the command returns - sleep, then judge "
+        "the readback where it settled, and never repeat a target already sent. A "
+        "readback lagging the setpoint is normal; it closes in.\n"
         "CAMERAS: base_rgb/base_depth: wide view, BRIGHT = NEAR, right = +y, "
         "down = +x. near_rgb: oblique close-up for jaw/cup visibility, not "
         "base-frame directions.\n"
         f"BUDGET: {spec.max_steps} steps: align+close ~460, lift ~130, pour "
         "~300, right+down ~150. One stalled align can be retried from clear air, "
         "not from a nudge in place.\n"
-        "PROCEDURE (one phase per move; re-read state[eef], sensing lines, "
-        "grasp sensor and an image after every move):\n"
+        "PROCEDURE (one phase per move; re-read state, sensors and an image after "
+        "each):\n"
         "1. LOOK: read base_rgb, apply BINDING, remember which object[i] is "
         "the cup and which is the bowl.\n"
         "2. ALIGN: with the arm at rest, servo_grasp(blob=<cup i>, "
-        'approach="side"). The tool owns the tilt and the grip height and plays its '
-        "own phases through to the close, so do not send a close of your own after it. "
-        "A phase that stops short may have brushed the cup - re-read it before trying "
-        "again.\n"
-        "3. CLOSE (top grasp only): gripper 0.0, sleep, read the sensor (expect HELD at the "
-        "gap the task notes call good). A gap well under the object's own width "
-        "means air or a single wall: the latch "
-        f"still calls that HELD, so get back to z <= {close_z}, open there, then "
-        "re-align - never lift on it. NOTHING HELD: re-align once more, then "
-        "accept and report.\n"
-        "4. LIFT: staged raises to z ~0.22, capped ~4.2 cm each, sensor after "
-        "each. Swing/slosh with a stable gap is normal.\n"
+        'approach="side"). The tool owns the tilt and grip height and plays through '
+        "to the close; send no close after it. A phase that stops short may have "
+        "brushed the cup - re-read before retrying.\n"
+        "3. CLOSE (top grasp only): gripper 0.0, sleep, read the sensor. A gap well "
+        f"under the object's own width is air or one wall - get back to z <= {close_z}, "
+        "open there, re-align, and never lift on it.\n"
+        "4. LIFT: staged raises to z ~0.22, capped per move, sensor after each; a "
+        "swing or slosh with a stable gap is normal.\n"
         "5-7. POSITION, POUR, RIGHT: follow the task notes for the stand-off, the "
         "roll angle and the stage size; sleep and re-read state[eef] "
         "between stages, watching near_rgb for the held cup.\n"

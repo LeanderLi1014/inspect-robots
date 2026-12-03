@@ -273,9 +273,20 @@ class GraspGovernor:
         close_in_place_max_z: float = CLOSE_IN_PLACE_MAX_Z,
         release_max_z: float = RELEASE_MAX_Z,
         floor_z: float = 0.0,
+        object_pose: bool = False,
     ) -> None:
         self.target_cube = target_cube
         self._echo = echo
+        # Whether this rig can report the OBJECT'S OWN POSE, as opposed to what is
+        # between the pads. Default False, because that is the honest default: a
+        # camera-and-encoder cell can measure a gap and a wrist, and nothing else.
+        # A simulator can read the body's pose straight out of the physics scene,
+        # and doing so makes the latch quietly stronger than any real one - it
+        # catches a cup sliding out of the jaws that the finger gap would still
+        # describe as a grip. That is a capability of the SIMULATOR, not of the
+        # policy, so a task that wants its numbers to transfer turns it off and
+        # finds out here whether the fingers were enough.
+        self._object_pose = bool(object_pose)
         # Tactile windows are tunable per embodiment: a handle grasp sits the
         # object centre farther from the jaw centre (wider jaw_window) and pinches
         # a thinner bar (lower finger_empty) than a face-to-face cube grip. A mug
@@ -315,6 +326,16 @@ class GraspGovernor:
         self._width_measured = False
         self._last_said: str | None = None
         self._protected: list[tuple[float, float, float]] = []
+        #: Perceived obstacles as axis-aligned horizontal boxes ``(x, y, hx, hy)``
+        #: from the depth foreground, refreshed every frame. This is what the
+        #: footprint gates below judge against once a rig can supply it - it is the
+        #: same information a pose read would give (where the body stands and how
+        #: wide it is) obtained from a sensor the cell actually has. A box rather
+        #: than a disc on purpose: a single view only sees the near half of a body,
+        #: so its centroid sits a few mm off the true axis, while its bounding box
+        #: still spans the whole silhouette. A radius built on that centroid would
+        #: be short by exactly the part of the body the camera cannot see.
+        self._footprints: list[tuple[float, float, float, float]] = []
 
     # ------------------------------------------------------------------ #
     # Wiring
@@ -322,6 +343,23 @@ class GraspGovernor:
     def bind(self, probe: CubeProbe | None) -> None:
         """Attach the privileged cube read (``None`` degrades to fingers only)."""
         self._probe = probe
+
+    def observe_footprints(self, footprints: Sequence[tuple[float, float, float, float]]) -> None:
+        """Hand in the perceived obstacle boxes for this frame.
+
+        Each entry is ``(x, y, half_x, half_y)`` in the base frame: the horizontal
+        bounding box of one foreground blob. Callers that can segment their scene
+        pass every blob, not just the target - the point of the footprint gates is
+        to stop the pads from raking through the body they mean to grip, and a gate
+        that has to be told which body that is needs the answer handed to it.
+
+        Passing an empty sequence is a real answer too ("nothing seen") and is kept
+        distinct from never having called this at all: the latter falls back to the
+        pose read, the former does not invent an obstacle.
+        """
+        self._footprints = [
+            (float(x), float(y), abs(float(hx)), abs(float(hy))) for x, y, hx, hy in footprints
+        ]
 
     def protect_footprint(self, x: float, y: float, radius_m: float) -> None:
         """Keep the wrist out of a fixed obstacle's column (the receiving bowl).
@@ -346,6 +384,7 @@ class GraspGovernor:
         self._cube = None
         self._cube_width_mm = None
         self._width_measured = False
+        self._footprints = []
         self._last_said = None
 
     @property
@@ -358,6 +397,15 @@ class GraspGovernor:
     # ------------------------------------------------------------------ #
     def sync(self, observation: Observation) -> None:
         """Fold one observation's proprioception (and cube read) into the state."""
+        # The probe is the object's POSITION, and ``pre_check`` needs it to keep the
+        # pads from descending onto the vessel it means to grip. That is a safety
+        # rule, not a grip claim, so it keeps reading the pose even when the latch
+        # is told not to: see ``object_pose`` for which of the two is allowed to
+        # depend on it. The footprint gates PREFER ``observe_footprints`` - boxes
+        # from the depth foreground, which a cell can produce and a simulator
+        # cannot honestly claim to lack - and fall back to this pose read only while
+        # that foreground is empty. On hardware the probe is ``None``, so the
+        # fallback is dead by construction rather than by discipline.
         self._cube = self._probe() if self._probe is not None else None
         eef = observation.state.get("eef")
         if eef is not None:
@@ -373,11 +421,28 @@ class GraspGovernor:
             vec = np.asarray(fingers, dtype=np.float64).reshape(-1)
             if vec.size >= 2:
                 self._state.fingers = (float(vec[0]), float(vec[1]))
-        if self._cube_width_mm is None and self._cube is not None:
-            # Coarse fallback until a measured span arrives: a cube resting flat
-            # has its centre about one half-width up. The physics root can sit
-            # a few mm off the geometric centre, so this guess is approximate.
-            self._cube_width_mm = 2000.0 * float(self._cube[2])
+        # No width fallback from the object's height. The old ``2000 * root_z``
+        # guess ("a cube resting on its face is half a width up") reads 4.6 mm for
+        # a cup standing on its base - the code said so itself and used it anyway,
+        # so the gap gate compared a 47 mm grip against a 4.6 mm "body" and called
+        # it 42 mm of air. A wrong number that is present beats no number at all
+        # only when it is roughly right; this one is off by a factor of ten, and it
+        # arrives exactly when the real measurement has not.
+        #
+        # Until a measured span lands, ``_width_measured`` stays False and the
+        # latch falls back to the fingers alone (see ``gap_is_a_body_grip``) - the
+        # same information a cell without a depth camera has, so nothing was lost
+        # here that a real rig ever had.
+        #
+        # The footprint gates get the same honesty treatment. With no pose read and
+        # no perceived boxes there is nothing to keep the pads off a body, which is
+        # a different statement from "the coast is clear" - so it goes to the human
+        # log once rather than being inferred from the absence of a refusal.
+        if not self._object_pose and not self._footprints:
+            self._say(
+                "footprint gate: no depth boxes and no pose read yet - the two gates that "
+                "keep the pads off a body are not armed"
+            )
         self._update_hold()
 
     def _finger_abs(self) -> tuple[float, float]:
@@ -389,6 +454,11 @@ class GraspGovernor:
         """The pad gap in millimetres (the two finger joints, summed)."""
         low, high = self._finger_abs()
         return 1000.0 * (low + high)
+
+    @property
+    def floor_z(self) -> float:
+        """World z of the surface every clearance gate is measured from."""
+        return self._floor_z
 
     def set_cube_width_mm(self, width_mm: float) -> None:
         """Override the cube width with a direct measurement (the RGB-D span).
@@ -450,7 +520,15 @@ class GraspGovernor:
         return self.gap_mm() - float(self._cube_width_mm)
 
     def _cube_in_jaw(self) -> bool:
-        """True when the cube is between the pads (privileged tactile read)."""
+        """True when the cube is between the pads (privileged tactile read).
+
+        With no object pose available there is nothing to compare against, and the
+        answer is ``True``: "no evidence it left" is not "evidence it is gone", and
+        a latch that disarms on a missing measurement drops a cup that is still in
+        the jaws. The fingers and the image carry the decision instead.
+        """
+        if not self._object_pose:
+            return True
         offsets = self._grip_offsets()
         if offsets is None:
             return True  # no read available: trust the fingers alone
@@ -594,6 +672,14 @@ class GraspGovernor:
         no arm motion can clear, since the offsets are wrist-relative.
         """
         state = self._state
+        if not self._object_pose:
+            # Slip is defined as "the body moved relative to the grip", which needs
+            # a second, independent measurement of the body. Measuring it off the
+            # same wrist that is moving is not a check, it is arithmetic on a
+            # constant. Without an object pose this governor stays quiet and the
+            # policy judges "is it still in there" from the gap and the image.
+            state.slipping = False
+            return
         offsets = self._grip_offsets()
         if offsets is None:  # pragma: no cover - guarded by the latch condition
             state.slipping = False
@@ -625,6 +711,39 @@ class GraspGovernor:
     # ------------------------------------------------------------------ #
     # Layer 1: refuse a planned move before it costs a step
     # ------------------------------------------------------------------ #
+    def has_obstacles(self) -> bool:
+        """Whether the footprint gates have anything to judge against.
+
+        Two sources, in this order: the perceived boxes (a depth foreground the
+        caller segmented), then the pose read (a simulator). A cell that reports
+        neither has no footprint gate - not a permissive one, and ``status_lines``
+        says so rather than letting silence read as clearance.
+        """
+        return bool(self._footprints) or self._cube is not None
+
+    def _footprint_at(self, x: float, y: float) -> tuple[float, float] | None:
+        """The centre of the obstacle whose footprint covers ``(x, y)``, or ``None``.
+
+        Perceived boxes are tried first: they say the same thing a pose read does
+        (where the body stands, how wide it is) using a sensor the cell has, so the
+        gates below run identically in a lab and in a simulator. The pose read is
+        the fallback for a rig whose depth foreground is empty - and on a cell that
+        is ``None``, which means no gate rather than a gate that always passes.
+        """
+        for bx, by, hx, hy in self._footprints:
+            if (
+                abs(float(x) - bx) < hx + FOOTPRINT_PAD_MARGIN
+                and abs(float(y) - by) < hy + FOOTPRINT_PAD_MARGIN
+            ):
+                return bx, by
+        cube = self._cube
+        if cube is None:
+            return None
+        radius = (self._cube_width_mm or 0.0) / 2000.0 + FOOTPRINT_PAD_MARGIN
+        if math.hypot(float(x) - float(cube[0]), float(y) - float(cube[1])) < radius:
+            return float(cube[0]), float(cube[1])
+        return None
+
     def pre_check(self, waypoints: npt.NDArray[np.float64]) -> str | None:
         """Vet a whole planned ``move_to``; return the refusal reason, else ``None``.
 
@@ -755,7 +874,7 @@ class GraspGovernor:
                 )
         if (
             not state.holding
-            and self._cube is not None
+            and self.has_obstacles()
             and abs(state.pitch) > HORIZONTAL_PITCH
             and abs(pitch_end) > HORIZONTAL_PITCH
         ):
@@ -769,24 +888,24 @@ class GraspGovernor:
             # it: since the 2026-11-26 run it too lowers beside the body and slides
             # in level (pre_check never vets a contributed chunk, so the skill has
             # to keep itself inside the rule this gate enforces).
-            radius = (self._cube_width_mm or 0.0) / 2000.0 + FOOTPRINT_PAD_MARGIN
-            cx, cy = float(self._cube[0]), float(self._cube[1])
             open_along = float(grip_path.min()) > GRIP_OPEN_FRACTION
             if open_along:
                 over = [
                     i
                     for i in np.flatnonzero(np.diff(z_path) < -DESCEND_DZ)
-                    if math.hypot(float(path[i, _X]) - cx, float(path[i, _Y]) - cy) < radius
+                    if self._footprint_at(path[i, _X], path[i, _Y]) is not None
                 ]
                 if over:
                     i = int(over[0])
-                    dx = float(path[i, _X]) - cx
-                    dy = float(path[i, _Y]) - cy
+                    hit = self._footprint_at(path[i, _X], path[i, _Y])
+                    dx = float(path[i, _X]) - hit[0]
+                    dy = float(path[i, _Y]) - hit[1]
                     return (
                         f"the jaws are open and the wrist is horizontal "
                         f"(pitch {state.pitch:.2f}), and this path lowers them at "
                         f"x={float(path[i, _X]):.3f}, y={float(path[i, _Y]):.3f}, "
-                        f"{math.hypot(dx, dy):.3f} m from the vessel at x={cx:.3f}, y={cy:.3f} "
+                        f"{math.hypot(dx, dy):.3f} m from the body at x={hit[0]:.3f}, "
+                        f"y={hit[1]:.3f} "
                         "- inside its footprint. Open horizontal pads descending onto an "
                         "upright vessel strike its rim and lever it over. Grip it by moving in "
                         "HORIZONTALLY at grip height: call servo_grasp, or drop beside the "
@@ -809,15 +928,16 @@ class GraspGovernor:
             rise = [
                 i
                 for i in np.flatnonzero(np.diff(z_path) > DESCEND_DZ)
-                if math.hypot(float(path[i, _X]) - cx, float(path[i, _Y]) - cy) < radius
+                if self._footprint_at(path[i, _X], path[i, _Y]) is not None
             ]
             if rise:
                 i = int(rise[0])
-                dx = float(path[i, _X]) - cx
-                dy = float(path[i, _Y]) - cy
+                hit = self._footprint_at(path[i, _X], path[i, _Y])
+                dx = float(path[i, _X]) - hit[0]
+                dy = float(path[i, _Y]) - hit[1]
                 where = (
                     f"x={float(path[i, _X]):.3f}, y={float(path[i, _Y]):.3f}, "
-                    f"{math.hypot(dx, dy):.3f} m from the vessel at x={cx:.3f}, y={cy:.3f}"
+                    f"{math.hypot(dx, dy):.3f} m from the body at x={hit[0]:.3f}, y={hit[1]:.3f}"
                 )
                 if not open_along:
                     air = self.jaw_air_mm()
@@ -1117,6 +1237,7 @@ class GovernedEmbodiment(IsaacSimEmbodiment):
         close_in_place_max_z: float = CLOSE_IN_PLACE_MAX_Z,
         release_max_z: float = RELEASE_MAX_Z,
         floor_z: float | None = None,
+        object_pose: bool = True,
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -1131,6 +1252,12 @@ class GovernedEmbodiment(IsaacSimEmbodiment):
             close_max_z=close_max_z,
             close_in_place_max_z=close_in_place_max_z,
             release_max_z=release_max_z,
+            # This class IS the simulator adapter, so it can see the scene and says
+            # so - explicitly, per task. ``object_pose=False`` is how a task opts
+            # out of the privileged read and asks its policy to work from the gap
+            # and the camera alone. The pour does exactly that: the numbers it
+            # produces have to survive a cell that cannot read the cup's pose.
+            object_pose=object_pose,
             # The cell's table height is already a value the embodiment carries (it
             # is what the foreground segmentation is cut against), so the gates read
             # it instead of a constant. Sim's table is at 0 and the behaviour is
@@ -1168,6 +1295,7 @@ class GovernedEmbodiment(IsaacSimEmbodiment):
         """Reset the sim, then the latch, and log the seeded spawn (human log only)."""
         observation = super().reset(scene, seed=seed)
         self.governor.reset()
+        self._sync_footprints()
         self.governor.sync(observation)
         self._sync_measured_width()
         cube = self.governor._cube
@@ -1183,6 +1311,7 @@ class GovernedEmbodiment(IsaacSimEmbodiment):
         """Enforce the latch, step, then fold the new state back into the governor."""
         action, notes = self.governor.enforce(action)
         result = super().step(action)
+        self._sync_footprints()
         self.governor.sync(result.observation)
         self._sync_measured_width()
         return replace(
@@ -1190,6 +1319,16 @@ class GovernedEmbodiment(IsaacSimEmbodiment):
             observation=self._annotate(result.observation, notes),
             info={**dict(result.info), **self.governor.telemetry},
         )
+
+    def _sync_footprints(self) -> None:
+        """Hand this frame's perceived obstacles to the footprint gates.
+
+        A no-op here: this embodiment reasons about one target it is told about, and
+        the pose read already covers the gates for it. A subclass whose depth stream
+        enumerates the scene overrides this to call ``governor.observe_footprints``
+        with every blob - then the gates stop depending on a pose read the hardware
+        does not have, and the same code runs in both places.
+        """
 
     def _sync_measured_width(self) -> None:
         """Feed the RGB-D measured cube span into the governor's width gauge.
