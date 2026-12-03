@@ -2714,6 +2714,32 @@ def test_combined_notes_fit_the_agent_character_limit() -> None:
         assert n <= 8 * 1024, f"task {name}: eval_notes is {n} characters (limit 8192)"
 
 
+_BRIEF_CEILING = 6800
+
+
+def test_the_brief_keeps_room_to_grow() -> None:
+    """The 8 KiB cap is a cliff, not a budget - stay well under it.
+
+    Before 2026-12-03 the pour brief measured 8185 of the 8192 characters the API
+    allows: seven characters of slack. Every later edit - one clause, one number -
+    turned into a ``ConfigError`` raised before Isaac had booted, i.e. minutes of
+    GPU startup lost to a text change. Nothing "protected" the headroom because
+    the only test in place asserted the API limit itself.
+
+    The brief was condensed to ~6.6k by deleting what the runtime already says
+    (tool descriptions, the governor's refusal texts, the sensor line's own
+    wording) rather than any rule. This ceiling pins that result with ~200
+    characters of room, so the next edit either fits or has to argue with a test.
+    """
+    geo = _exec_runner_geometry()
+    for name, spec in geo.TASKS.items():
+        n = len(geo._base_notes(spec))
+        assert n <= _BRIEF_CEILING, (
+            f"task {name}: eval_notes is {n} characters (ceiling {_BRIEF_CEILING}); "
+            "cut a duplicate instead of raising the ceiling"
+        )
+
+
 def test_pour_budget_phases_fit_the_step_cap() -> None:
     """The phase allowances the brief quotes have to fit the cap it also quotes.
 

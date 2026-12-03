@@ -3735,3 +3735,54 @@ BINDING/CLOSE 几个冗余段补回）。
 - `ruff check` / `ruff format --check`：干净，222 files already formatted。
 - 推送走 SSH over 443（github.com:22 在本机被中间网络阻断）。
 
+## 第四十一次：题面凝练 8185 → 6579，只删重复、不删判据（12-03 10:20，已改代码，**未跑仿真**）
+
+### 一、为什么动
+
+`_base_notes` 量到 **8185 / 8192**，只剩 **7 个字符**。这不是"提示词有点长"，
+而是**任何一次加句都会在 Isaac 启动前抛 `ConfigError`**——几分钟 GPU 启动白等，
+而且没有任何测试保护这个余量（唯一那条只断言 API 上限 8192 本身）。
+
+### 二、删了什么（全部是"别处已经说过"的）
+
+1. `SERVO_GRASP` / `SET_ROI` 两段：把 `servo_grasp_tool()` 与 `set_roi_tool()` 的
+   schema 描述里已有的内容（side 的语义、窗口 clamp、重读）删掉，只留 schema 没说的
+   东西（approach 轴、`cut:` 的成因、留边半宽）。
+2. `GOVERNOR`：五条上限各说一遍，不再解释第二遍。每条被触发时 governor 自己会打出
+   "at most 4.5 cm，z <= 0.116" 这类带数字的拒绝文本。
+3. `PROCEDURE` 第 3/4/8 步：与 `POUR_NOTES` 几乎逐字重复，删；`3. CLOSE (top grasp
+   only)` 这条 pour 永远走不到的支路也删（tool 描述里仍有）。
+4. 解释性从句："so parcels drop in rather than bounce out"、"the command is held a beat
+   so the pads can travel"、"run13's rim landing"。
+5. `GRASP SENSOR` 段合并进 `GRIPPER`；`THE GRASP RUNS ITSELF` 从 451 压到 ~290
+   （"CLOSE 不等于夹住"这条判断保留，过程中的相序细节交给 tool 描述）。
+
+### 三、没删什么（这些没有任何消息替它们说）
+
+- 用 ROLL 不用 PITCH；嘴朝 +y、落到碗上方；"看珠子离开杯口"，空转一次再滚 0.15 rad；
+- 用 MOTION 判抓取（gap 停住 + 随手动）；保持抓取倾角；不要一边倒一边回正；
+- 窗口被切会拉偏质心（`cut:`）——这是唯一能解释"质心为什么突然跳"的句子。
+
+测试锁死的 13 条短语全部保留；两条禁旧常数的测试（43-49 mm、1.35 rad / 64 deg、
+`~4.2`、`aim ~0.1 under`）仍过。
+
+### 四、新增的护栏
+
+`test_the_brief_keeps_room_to_grow`：上限 **6800**（现 6579，留 ~200 给后续编辑），
+越线就报"去删一句重复，别抬上限"。原来那条 8192 的测试保留（它断言的是 API 契约）。
+
+### 五、质量门
+
+- `pytest -q plugins/inspect-robots-isaacsim`：**193 passed**。
+- `pytest -q tests plugins/inspect-robots-isaacsim`：2847 passed / **2 failed**，就是
+  第四十节查清的那两条排序依赖（ntfs 上 `EPERM`、`a..b` 被沙箱网络拦截），与本次无关。
+- `ruff check .` / `format --check`：干净。
+
+### 六、没做的
+
+- **没跑仿真**。纯文本改动、不碰代码路径，但"模型还找不找得到 roll 和停止条件"只能
+  跑一次才算数。下一轮跑要盯：会不会又去试 pitch、滚到哪一步停、0.15 rad 那一步还做不做。
+- 抬升上限消息里 `z <= 0.116` 的四舍五入问题**没修**（0.116−0.0708=0.0452 > 0.045，
+  run19 的 turn 16/18 因此连吃两次拒绝）。这是独立的小 bug，等确认凝练没退化再动。
+- 第二档（删 GOVERNOR/CONTACT 的"预告"，靠拒绝消息现学）与第三档（把倒水做成技能）
+  都**没动**。
