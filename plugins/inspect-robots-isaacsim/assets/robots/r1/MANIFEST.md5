@@ -1,0 +1,17 @@
+c4621ac884d7e86639d6150330b133e1  ./r1_robot_description_latest/launch/eyeinhand_left_camera.launch.py
+ebaa9b93eda050eb21ed430b06d6af25  ./r1_robot_description_latest/launch/publish_cameras_tf.launch.py
+3b47132409ee08550938b14cfdf30249  ./r1_robot_description_latest/urdf/desk.urdf
+ffae44c4ef7dbb4da6cc0a5dc34bd816  ./r1_robot_description_latest/urdf/initial_positions.yaml
+f9efc2b4aea041896a30d23c847a2a1a  ./r1_robot_description_latest/urdf/r1_robot_description.xacro
+359e3eb7f3f38257e824248f9cc2b09b  ./r1_robot_description/urdf/r1_sim.urdf
+9a8446a72a2c9fcdd04303ca6e7e110d  ./usd/.asset_hash
+d8246989e5fb09299a471aca9efbe80d  ./usd/config.yaml
+9cf0721ad0e1d16abc42037aefb3f410  ./usd/r1_sim/payloads/base.usda
+84cee65947e63c2f4d9e301bab9ef6dd  ./usd/r1_sim/payloads/geometries.usd
+a12010aa556d0217ff58399a34cc0ae5  ./usd/r1_sim/payloads/instances.usda
+1a1588a2f10f3866b53d02ebf4c2241d  ./usd/r1_sim/payloads/materials.usda
+13ada260dd49faf095d12b594f1fceac  ./usd/r1_sim/payloads/Physics/mujoco.usda
+a299ca99a02d0c651c9958a5460f33af  ./usd/r1_sim/payloads/Physics/physics.usda
+67038d0a7ae42f4ccaeff92ef3f4f315  ./usd/r1_sim/payloads/Physics/physx.usda
+b6198a76d11ed2cc705a61b041d2e2aa  ./usd/r1_sim/payloads/robot.usda
+6032e141b7a2f6c5340ae9f76f640e48  ./usd/r1_sim/r1_sim.usda

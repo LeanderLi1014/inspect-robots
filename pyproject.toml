@@ -87,6 +87,10 @@ include = ["src/inspect_robots", "tests", "README.md", "LICENSE"]
 line-length = 100
 target-version = "py311"
 src = ["src", "tests"]
+# Vendored third-party files (robot descriptions, ROS launch scripts, converted
+# USD) are data we ship, not code we own: reformatting them would break the
+# bit-for-bit comparison against their source that the asset manifest relies on.
+extend-exclude = ["plugins/*/assets"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "C4", "SIM", "RUF", "D1"]

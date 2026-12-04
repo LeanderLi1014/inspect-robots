@@ -1,0 +1,21 @@
+# Default initial positions for fairino_description's ros2_control fake system
+
+initial_positions:
+  waist_gyration_joint: 1.57
+  waist_tilt_joint: 0
+  j1: -0.192061
+  j2: 1.199937
+  j3: -1.499820
+  j4: 1.39
+  j5: 0.0
+  j6: 0.0
+  j7: 0.0
+  j8: 0.192061
+  j9: 1.199937
+  j10: 1.499820
+  j11: 1.39
+  j12: 0.0
+  j13: 0.0
+  j14: 0.0
+
+

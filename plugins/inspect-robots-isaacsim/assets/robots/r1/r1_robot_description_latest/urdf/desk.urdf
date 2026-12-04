@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- This URDF was automatically created by SolidWorks to URDF Exporter! Originally created by Stephen Brawner (brawner@gmail.com) 
+     Commit Version: 1.6.0-4-g7f85cfe  Build Version: 1.6.7995.38578
+     For more information, please see http://wiki.ros.org/sw_urdf_exporter -->
+<robot
+  name="desk">
+  <link
+    name="desk_base_link">
+    <inertial>
+      <origin
+        xyz="-0.0796221496694634 0.110938271164683 1.42347566815206"
+        rpy="0 0 0" />
+      <mass
+        value="33.9828880372375" />
+      <inertia
+        ixx="0.625107402826342"
+        ixy="-2.43199667779595E-05"
+        ixz="0.0187796779799781"
+        iyy="3.32596109718327"
+        iyz="1.57791988554202E-05"
+        izz="3.27998683064902" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://r1_robot_description/meshes/desk.STL" />
+      </geometry>
+      <material
+        name="">
+          <color rgba="0 1 1 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://r1_robot_description/meshes/desk.STL" />
+      </geometry>
+    </collision>
+  </link>
+</robot>
