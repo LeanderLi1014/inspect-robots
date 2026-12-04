@@ -5388,3 +5388,135 @@ uniform token purpose = "guide"
 `ruff check` / `format --check` 全绿。`RESULT: on card True`。
 改动：`base.usda`（两个 Cube 各加 purpose）、`MANIFEST.md5`、`PROVENANCE.md`、
 `tests/test_r1_frozen.py`、`handoff.md` §60。**未提交、未推送。**
+
+## 六十一、暂停点：目标、已完成、下一步（12-04 11:1x，**只写文档，未改代码、未跑仿真**）
+
+用户要求把当前进度、待办与总目标落盘后暂停，下次从这里直接接上。本节是自包含的，
+只看这一节就能恢复工作，不需要回读 §58–§60。
+
+### 一、总目标
+
+仓库里两条任务线，最终合并回一条主线：
+
+| 线 | 状态 | 分支 |
+|---|---|---|
+| 倒水（Franka + 杯子，LLM 策略） | **已完成**，与 origin 一致 | `pour_cup` @ 2233ce4 |
+| R1 双臂抓 20 mm 方块放到纸板上 | **单步脚本跑通**，LLM 层未接 | `feat/r1-pick-place` @ 902daf6 |
+
+最终要把 `feat/r1-pick-place` 合回 `pour_cup`（或反向），所以新代码不能碰倒水路径的默认行为。
+三条工程约定不变：资产冻结（`MANIFEST.md5` + `PROVENANCE.md` + 冻结测试）、每次改完跑
+测试 + ruff、`handoff.md` 追加一节。
+
+### 二、本轮已完成（按发生顺序）
+
+1. **方案 1 落地**：右臂两片指垫碰撞从 `convexHull` 截短成指尖 25 mm 的 `Cube`
+   （finger link 帧 z 32.7–57.7 mm），视觉网格不动。结论：**单独截短不解决问题**。
+2. **排除两个错误假设**：不是够不到（EE 误差 4.3 mm），不是 pad 太长（真瓶颈是 pad 厚 30 mm
+   在 51.7° 斜姿态下把整盒最低点压低 20.3 mm）。
+3. **纯竖直下降这条臂做不到**（j8/j9 近奇异，240 步只降 6 mm）→ 改**分 8 段 slerp 转腕**
+   到工具轴竖直，再竖直下降。
+4. **修掉放置目标 293 mm 的 bug**：`in_ee_block[2]` 是 EE 帧坐标，被当成世界高度用。
+   改 `in_world = rot_l @ in_ee_block` 后 **`RESULT: on card True`**（run 31）。
+5. **腕相机"小黑块"定案**：就是自己加的两个碰撞 `Cube` 被渲染（无材质→发灰发黑）。
+   加 `uniform token purpose = "guide"` 后 run 32 **逐位复现** run 31 的每一个数，
+   物理零影响，画面干净。
+6. **资产与仓库卫生**：`meshes` 原来是指向录制机 130 MB 目录的符号链接，`unlink` 掉并修正
+   `PROVENANCE.md` 两处错误表述；新增 `test_the_tree_holds_no_symlinks`（原来的收集方式
+   `rglob + is_file()` 会把指向目录的链接静默过滤掉）。
+7. **提交**：从 `pour_cup` 建 `feat/r1-pick-place`，38 文件、12707 行，sha `902daf6`，
+   工作区干净。**未推送**（github.com:22 被阻断，推要走 SSH over 443，命令见 `MEMORY.md`）。
+
+### 三、当前可复现的结果（run 32，也是 run 31）
+
+```
+hover err 32.8 mm | wrist 8 段 worst 33.2 mm | descend err 10.6 mm
+closed gap 41.9 mm | lift dz +49.0 mm | lower err 16.7 mm
+bottom 0.8702（桌面 0.8700） | 松开后滑移 0.0 mm | 离纸板心 (−5.9, −15.9) mm
+RESULT: on card True
+```
+
+复现命令（GPU，需临时 systemd 单元绕开 4 GB `RLIMIT_AS`）：
+
+```
+systemd-run --user --collect --unit=pick32 -p LimitAS=infinity /bin/bash -c \
+  '/media/li/1/isaac6_env/bin/python \
+   plugins/inspect-robots-isaacsim/scripts/pick_place_block_r1.py \
+   --cameras --out /tmp/pickrun13 > /tmp/pick32.log 2>&1; echo EXIT=$? >> /tmp/pick32.log'
+```
+
+测试口径：`pytest tests plugins/inspect-robots-isaacsim plugins/inspect-robots-tasks` →
+**2881 passed / 6 skipped / 2 failed**，两条失败是已知非回归（chatwire 被沙箱网络拦、
+frames 在 ntfs-3g 上拿到 EPERM 而非 ENAMETOOLONG）。ruff 全绿。
+
+### 四、下一步（顺序固定，不许跳）
+
+路线选的是 **C 路：给 `IsaacSimEmbodiment` 加 env 工厂注入**。因为倒水自己也不注册 gym，
+是寄生 `Isaac-Stack-Cube-Franka-IK-Abs-v0` + `scene_hook(env_cfg)` 改 cfg；R1 寄生不了
+（16 关节、双臂、独有 link 名，mdp 项全写死 panda 名字），只能自己给 gym 形状的环境。
+
+| # | 做什么 | 验收门（做不到就不许进下一步） |
+|---|---|---|
+| **M0** | 分支基线 | ✅ 已完成，`902daf6` |
+| **M1** | `plugins/inspect-robots-isaacsim/src/inspect_robots_isaacsim/embodiment.py` 加 `env_factory` 注入点 | 默认 `None` 时倒水路径**逐字不变**（老测试全绿）+ 用 FakeEnv 单测覆盖注入分支。**这是唯一要碰共享代码的地方** |
+| **M2** | `robots/r1_env.py`：gym 形状适配器，只需 `reset/step/close/unwrapped.scene[name]` | **不开 LLM**、用固定动作序列复现 run 32 的 `on card True` |
+| **M3** | `pick_place.py`：Task + Rubric + 场景 spec（照倒水的 `pour.py` 形状） | 单测：Rubric 对 run 32 的终态判 True，对"方块留在桌面"判 False |
+| **M4** | `run_pick_place_r1.py` 接 `LLMAgentPolicy` | 跑通首个 episode 并落盘视频/日志，**不要求成功** |
+| **M5** | 调 prompt / 观测 / 步预算 | 连续 3 次 `on card True` |
+| **M6** | governor / `servo_grasp` 收尾（可选） | 无碰撞穿模、无超限位 |
+
+`eef_abs` 的语义是 `[x, y, z, yaw, pitch, grip]`，**基姿态就是竖直俯抓**，与 §59 定下的
+竖直抓取天然吻合 —— 这是这条路线能省事的关键，不要反过去改成 6D pose 接口。
+
+### 五、还没做的物理属性（用户已认可方向，参数未拍板）
+
+审计结论：**机器人侧目前零物理材质绑定**（12 个 collision prim 没有一个 `MaterialBindingAPI`），
+`physics.usda` 里也没有 solver 迭代设置。建议值（落地前先给用户过一遍）：
+
+| 接触对 | 静摩擦 | 动摩擦 | 依据 |
+|---|---|---|---|
+| 指垫（橡胶） | 1.0 | 0.8 | 橡胶对 ABS/PLA |
+| 方块（打印件） | 0.5 | 0.45 | 硬塑料互摩 |
+| 桌面 | 0.6 | 0.5 | 木/亚克力台面 |
+| 纸板 | 0.5 | 0.45 | 纸对塑料，偏低才滑得动 |
+
+外加：机器人 collision 的 `contactOffset` 设 2 mm（默认 0 会让接触抖动）；
+`physxScene` 的 `solver:velocityIterationCount` 从 0 提到 2。
+
+落地位置：`base.usda` 加 `Material` + 每个 collision prim 加 `MaterialBindingAPI`；
+`MANIFEST.md5` / `PROVENANCE.md` 第 5 条偏离；`tests/test_r1_frozen.py` 加一条锁材质绑定；
+`physics.usda` 加 solver 设置。**改完必须重跑 run 序列**——抓取现在靠 `7.2 N/指` 的夹持力
+和 `gap 41.9 mm` 的浅接触，摩擦一提可能把方块"粘"在指垫上带飞，也可能因为接触刚度变硬
+把方块弹开。别假设只会变好。
+
+### 六、已知风险 / 粗糙处（按优先级）
+
+1. **单步速度差 10 倍**：共享的 `_EEF_MAX_STEP` z 向 2 mm/步，R1 实测只有 0.2 mm/步。
+   M2 的 `step()` 里必须循环多次 `_ik_step`，否则 LLM 的 `move_to` 会 stall 到超预算。纯 CPU 可验。
+2. **R1 没有深度流**：`_camera_cfg` 没写 `data_types`，`_DEPTH_STREAMS` 只认 `base_depth`。
+   M2 顺手给 D405 加 `distance_to_image_plane`，否则 LLM 只能从 RGB 猜位置。
+3. **`gap 41.9 mm` 对 20 mm 方块** = 只靠 pad 下缘约 12 mm 接触，属于"擦着"抓起来的。
+   `PAD_FLOOR_CLEARANCE` 仍 11 mm（竖直姿态可降到 4 mm 换来 16 mm 接触），但**这会改掉
+   run 32 的基线**，要等 M2 复现之后再单独做，并记录新基线。
+4. **`r1.EE_OFFSET` 还是 89.5**，实测 134.7；脚本自己用实测值绕过了，别顺手"修"它而不看 §48。
+5. 斜姿态段恒定 33 mm 位姿误差未消（不影响结果，但会干扰 M5 的 rubic 阈值设定）。
+6. 相机内参 `f = 337 px` 与录制反推的 505 px 不一致（`test_r1_frozen.py` 已把现值锁死，
+   要改得同时改测试与对齐数据）。
+
+### 七、恢复入口
+
+下次开工第一句可以直接说"继续 M1"，我需要先做的事已经在第四节写死。开工前顺手确认：
+
+```
+cd /media/li/1/inspect_robots/inspect-robots
+git branch --show-current        # 期望 feat/r1-pick-place
+git log -1 --oneline             # 期望 902daf6
+git status --short               # 期望只有 handoff.md（本节）未提交
+md5sum plugins/inspect-robots-isaacsim/assets/robots/r1/usd/r1_sim/payloads/base.usda
+                                 # 期望 9cf0721ad0e1d16abc42037aefb3f410
+```
+
+`base.usda` 的 md5 对不上就说明资产被动过，先查 `MANIFEST.md5` 再往下走。
+
+另外两个待用户拍板的事项（不阻塞 M1）：
+- `feat/r1-pick-place` 现在只在本地，**要不要先推上去**（走 SSH over 443）；
+- 物理属性参数是照第五节直接用，还是先只上摩擦、solver 迭代留到 M5 之后。
