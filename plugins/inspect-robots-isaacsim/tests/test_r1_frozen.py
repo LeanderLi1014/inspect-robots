@@ -21,6 +21,7 @@ if it moves a camera, re-verified with ``scripts/scene_r1_cube.py``.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import numpy as np
@@ -145,17 +146,99 @@ def test_the_block_starts_clear_of_the_card() -> None:
 def test_the_fingertip_collision_boxes_stay_out_of_the_render() -> None:
     """Collision prims at the default purpose get drawn, in default grey.
 
-    The two fingertip cubes are the only geometry this repo authors itself, and
-    the first version left them at the default purpose: every wrist-view frame
-    then showed a dark grey block beside each finger, which read as an unknown
-    part rather than as collision geometry (handoff.md section 60). ``guide``
-    is also what the vendor asset does with its own collision prims, and it
-    does not touch physics - collision comes from ``PhysicsCollisionAPI``.
+    The fingertip cubes are the only geometry this repo authors itself, and the
+    first version left them at the default purpose: every wrist-view frame then
+    showed a dark grey block beside each finger, which read as an unknown part
+    rather than as collision geometry (handoff.md section 60). ``guide`` is also
+    what the vendor asset does with its own collision prims, and it does not
+    touch physics - collision comes from ``PhysicsCollisionAPI``.
+
+    Both arms carry one now, so each name must appear exactly twice: a single
+    hit means the left jaw silently fell back to the vendor's convex hull, which
+    is the 49 mm-against-39 mm asymmetry this file also guards.
     """
     root = Path(__file__).resolve().parents[1]
     text = (root / "assets/robots/r1/usd/r1_sim/payloads/base.usda").read_text(encoding="utf-8")
     for name in ("left_finger_link_1", "right_finger_link_1"):
-        start = text.index(f'def Cube "{name}"')
-        block = text[start : text.index("}", start)]
-        assert 'purpose = "guide"' in block, f"{name} would be rendered"
-        assert "PhysicsCollisionAPI" in block, f"{name} would not collide"
+        hits = [m.start() for m in re.finditer(f'def Cube "{name}"', text)]
+        assert len(hits) == 2, f"{name} appears {len(hits)}x, expected one per arm"
+        for start in hits:
+            block = text[start : text.index("}", start)]
+            assert 'purpose = "guide"' in block, f"{name} would be rendered"
+            assert "PhysicsCollisionAPI" in block, f"{name} would not collide"
+
+
+def test_the_fingertip_box_is_the_measured_tip_not_the_whole_pad() -> None:
+    """43 mm is the pad root's width, and using it here faked every grasp.
+
+    The collision box used to be 43 x 30 mm because that is the pad's overall
+    footprint - but the footprint belongs to the root at z 0..8. At the
+    fingertip the pad measures 17.5 x 21.6 mm, so the fat box stood 24 mm
+    inside each pad: the jaws closed on the block through an invisible wall
+    while the real pads were still in the air, which is the gap in the wrist
+    views (handoff.md sections 67-68).
+
+    The box and ``FINGER_TRAVEL`` have to move together - the fat box was also
+    what limited the jaw to the real 30-40 mm opening, so narrowing it alone
+    let the simulation open to 83 mm.
+    """
+    root = Path(__file__).resolve().parents[1]
+    text = (root / "assets/robots/r1/usd/r1_sim/payloads/base.usda").read_text(encoding="utf-8")
+    expected = {
+        "left_finger_link_1": (-0.016985, 0.0005),
+        "right_finger_link_1": (-0.0005, 0.016985),
+    }
+    for name, (lo, hi) in expected.items():
+        hits = [m.start() for m in re.finditer(f'def Cube "{name}"', text)]
+        assert hits, f"{name} is missing"
+        for start in hits:
+            block = text[start : text.index("}", start)]
+            scale = re.search(r"double3 xformOp:scale = \(([-0-9.e]+),", block)
+            move = re.search(r"double3 xformOp:translate = \(([-0-9.e]+),", block)
+            assert scale and move, f"{name} has no authored scale/translate"
+            half = float(scale.group(1)) / 2.0
+            centre = float(move.group(1))
+            assert centre - half == pytest.approx(lo, abs=1e-6), f"{name} x span moved"
+            assert centre + half == pytest.approx(hi, abs=1e-6), f"{name} x span moved"
+
+
+def test_both_jaws_open_to_the_same_width() -> None:
+    """The right jaw is the reference; the left one has to match it.
+
+    The right jaw is the only one measured against the real gripper (a 30 mm
+    cube goes in, a 40 mm one does not), so its open pose - each finger at
+    ``+-FINGER_TRAVEL`` - is the truth the left jaw is copied from. The left
+    fingers used to be pinned at the vendor's ``+-0.05`` stop, which left that
+    jaw 39 mm wider than the right one and showed up in the chest view.
+
+    Pinning is only half of it: the left pads also still used the vendor's
+    43 mm convex hull, whose inner face sits 24 mm from the link origin. Pinned
+    at ``+-0.02`` those hulls would interpenetrate by 9 mm, so the fingertip
+    box has to be there too - which is why both jaws now author one.
+    """
+    root = Path(__file__).resolve().parents[1]
+    r1_src = (root / "src/inspect_robots_isaacsim/robots/r1.py").read_text(encoding="utf-8")
+    travel = float(re.search(r"^FINGER_TRAVEL = ([-0-9.e]+)", r1_src, re.M).group(1))
+    assert travel == pytest.approx(0.020), "the open pose below is written for 20 mm"
+
+    base = (root / "assets/robots/r1/usd/r1_sim/payloads/base.usda").read_text(encoding="utf-8")
+    for link, want in (("l_left_finger_link", -travel), ("l_right_finger_link", travel)):
+        start = base.index(f'def Xform "{link}"')
+        block = base[start : start + 1600]
+        move = re.search(r"double3 xformOp:translate = \(([-0-9.e]+), 0, 0\.0895\)", block)
+        assert move, f"{link} has no authored open pose"
+        assert float(move.group(1)) == pytest.approx(want, abs=1e-9), (
+            f"{link} sits at {move.group(1)} but the right jaw opens at {want:+}"
+        )
+
+    phys = (root / "assets/robots/r1/usd/r1_sim/payloads/Physics/physics.usda").read_text(
+        encoding="utf-8"
+    )
+    for joint, want in (("l_left_finger_joint", -travel), ("l_right_finger_joint", travel)):
+        start = phys.index(f'def PhysicsFixedJoint "{joint}"')
+        block = phys[start : start + 2600]
+        anchor = re.search(r"point3f physics:localPos0 = \(([-0-9.e]+), 0, 0\.0895\)", block)
+        assert anchor, f"{joint} has no anchor"
+        assert float(anchor.group(1)) == pytest.approx(want, abs=1e-9), (
+            f"{joint} anchors at {anchor.group(1)} but base.usda puts the link at {want:+}"
+        )

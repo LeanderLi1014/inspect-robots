@@ -969,13 +969,16 @@ over "r1_robot_description"
             # finger and can never open. The right jaw is the mirror-image part
             # (same meshes, same joint axis, same origin), so the fix is to pin
             # each finger where the right jaw sits when fully open
-            # (r_left_finger_joint = -0.05). The left arm never moves in the
-            # recordings and neither finger joint is ever commanded, so freezing
-            # the open pose is equivalent to a driven prismatic joint here.
+            # (r_left_finger_joint = -FINGER_TRAVEL = -0.02). The left arm never
+            # moves in the recordings and neither finger joint is ever commanded,
+            # so freezing the open pose is equivalent to a driven prismatic joint
+            # here. Both jaws therefore show the same 39 mm gap; the earlier
+            # +-0.05 pin was the vendor's full 50 mm stop and left the left jaw
+            # visibly wider than the right one.
             # If the left jaw ever has to close, promote these to
             # PhysicsPrismaticJoint with the right jaw's drive block - see
             # handoff.md section 54.
-            point3f physics:localPos0 = (-0.05, 0, 0.0895)
+            point3f physics:localPos0 = (-0.02, 0, 0.0895)
             point3f physics:localPos1 = (0, 0, 0)
             quatf physics:localRot0 = (1, 0, 0, 0)
             quatf physics:localRot1 = (1, 0, 0, 0)
@@ -990,10 +993,10 @@ over "r1_robot_description"
             custom rel physics:body1
             prepend rel physics:body1 = </r1_robot_description/Geometry/world/robot_base_link/waist_gyration_link/waist_tilt_link/l_base_link/l_shoulder_Link/l_upperarm1_Link/l_upperarm2_Link/l_forearm1_Link/l_forearm2_Link/l_wrist1_Link/l_wrist2_Link/l_gripper_base_link/l_right_finger_link>
             # Mirror of l_left_finger_joint above: pinned where the right jaw's
-            # r_right_finger_joint sits when fully open (+0.05), so the two left
-            # pads end up 2 x 50 mm apart - the same 48.3 mm gap the right jaw
-            # was probed at (scripts/probe_r1.py, gap = stroke - 51.7 mm).
-            point3f physics:localPos0 = (0.05, 0, 0.0895)
+            # r_right_finger_joint sits when fully open (+FINGER_TRAVEL = +0.02),
+            # so both jaws show the same 39 mm gap. The left arm never moves in
+            # the recordings.
+            point3f physics:localPos0 = (0.02, 0, 0.0895)
             point3f physics:localPos1 = (0, 0, 0)
             quatf physics:localRot0 = (1, 0, 0, 0)
             quatf physics:localRot1 = (1, 0, 0, 0)

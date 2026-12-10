@@ -1109,3 +1109,153 @@ def test_viewport_framing_is_opt_in_and_reaches_only_the_gui_camera() -> None:
     body = ast.unparse(apply_fn)
     assert "omni.kit.viewport" in body, body[:200]
     assert "_CAMERA_RIG" not in body, "the framing must not read the policy rig"
+
+
+# --------------------------------------------------------------------------- #
+# M1: environment-factory injection and per-embodiment depth streams.
+#
+# The r1 cannot be expressed as an Isaac Lab task (16 joints, two arms, its own
+# link names), so it supplies a gym-shaped environment through ``env_factory``.
+# The factory path must never touch ``parse_env_cfg``/``gym.make`` - otherwise
+# the r1 would still need a registered stock task id - and the default path must
+# stay byte-for-byte the old one.
+# --------------------------------------------------------------------------- #
+class _FactoryEnv:
+    """Minimal gym-shaped environment: only what the adapter actually calls."""
+
+    def __init__(self) -> None:
+        self.reset_calls = 0
+        self.step_calls = 0
+        self.close_calls = 0
+        self.unwrapped = SimpleNamespace(scene={})
+
+    def _obs(self) -> dict[str, dict[str, np.ndarray]]:
+        return {
+            "policy": {
+                "eef_pos": np.array([[0.55, -0.18, 1.0]], dtype=np.float32),
+                "eef_quat": np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32),
+                "gripper": np.array([[0.0]], dtype=np.float32),
+            }
+        }
+
+    def reset(self, seed: int | None = None) -> tuple[Any, dict[str, Any]]:
+        self.reset_calls += 1
+        return self._obs(), {}
+
+    def step(self, action: Any) -> tuple[Any, Any, Any, Any, dict[str, Any]]:
+        self.step_calls += 1
+        return (
+            self._obs(),
+            np.array([0.0]),
+            np.array([False]),
+            np.array([False]),
+            {"success": False},
+        )
+
+    def close(self) -> None:
+        self.close_calls += 1
+
+
+def test_env_factory_builds_the_env_without_the_gym_task_registry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from inspect_robots import Action
+
+    built: list[_FactoryEnv] = []
+
+    def factory() -> _FactoryEnv:
+        env = _FactoryEnv()
+        built.append(env)
+        return env
+
+    emb = IsaacSimEmbodiment(
+        task_id="Isaac-Lift-Cube-Franka-v0",
+        action_mode="eef_abs",
+        cameras=(),
+        env_factory=factory,
+    )
+    monkeypatch.setattr(emb, "_ensure_app", lambda: None)
+
+    env = emb._ensure_env()
+    assert env is built[0]
+    assert emb._ensure_env() is env
+    assert len(built) == 1  # cached: reset/step reuse the same environment
+
+    emb._torch = _FakeTorch()  # _ensure_app normally sets this; the test mocks it out
+    result = emb.step(Action(data=np.array([0.55, -0.18, 1.0, 0.0, 0.0, 1.0])))
+    assert built[0].reset_calls == 0
+    assert built[0].step_calls == 1
+    assert result.info["success"] is False
+    # eef_abs state is assembled from the factory environment's own keys.
+    assert set(result.observation.state) == {"eef", "gripper"}
+
+    emb.close()
+    assert built[0].close_calls == 1
+    assert emb._env is None
+
+
+def test_env_factory_is_not_called_before_the_app_boots(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+
+    def factory() -> _FactoryEnv:
+        calls.append("factory")
+        return _FactoryEnv()
+
+    emb = IsaacSimEmbodiment(cameras=(), env_factory=factory)
+    monkeypatch.setattr(emb, "_ensure_app", lambda: calls.append("app"))
+    emb._ensure_env()
+    assert calls == ["app", "factory"]
+
+
+def test_depth_streams_are_per_embodiment_and_default_to_the_stock_one() -> None:
+    from inspect_robots.embodiment import CAMERA_CALIBRATION, METRIC_DEPTH
+
+    stock = IsaacSimEmbodiment()
+    assert stock._depth_streams == {"base_depth": ("base_rgb", 0.1, 2.0)}
+    # The default camera list declares only base_rgb, so depth is opt-in: the
+    # stock joint_pos profile must not advertise a stream it never renders.
+    assert METRIC_DEPTH not in stock.info.capabilities
+    with_depth = IsaacSimEmbodiment(
+        cameras=(("base_rgb", 224, 224, 3), ("base_depth", 224, 224, 1))
+    )
+    assert METRIC_DEPTH in with_depth.info.capabilities
+
+    streams = {"right_depth": ("right_rgb", 0.05, 3.0)}
+    emb = IsaacSimEmbodiment(
+        cameras=(("right_rgb", 640, 480, 3), ("right_depth", 640, 480, 1)),
+        depth_streams=streams,
+    )
+    assert emb._depth_streams == streams
+    assert streams is not emb._depth_streams  # copied: caller mutation cannot leak
+    assert {METRIC_DEPTH, CAMERA_CALIBRATION} <= emb.info.capabilities
+    # Declaring only the depth stream is enough: camera injection pulls its
+    # source sensor in even when that sensor's own RGB stream is not declared.
+    lonely = IsaacSimEmbodiment(
+        cameras=(("right_depth", 640, 480, 1),),
+        depth_streams=streams,
+    )
+    assert METRIC_DEPTH in lonely.info.capabilities
+
+
+def test_eef_workspace_limits_are_configurable() -> None:
+    # The stock z ceiling is 0.6, which is below the r1 table at 0.867; the
+    # first r1 LLM run clamped every grasp target there and dove the arm.
+    assert IsaacSimEmbodiment(action_mode="eef_abs").info.action_space.high[2] == 0.6
+    emb = IsaacSimEmbodiment(
+        action_mode="eef_abs",
+        cameras=(),
+        eef_workspace_limits=(
+            (0.15, 0.75),
+            (-0.45, 0.45),
+            (0.85, 1.40),
+            (-1.75, 1.75),
+            (-2.2, 2.2),
+        ),
+    )
+    assert emb.info.action_space.dim == 6
+    assert emb.info.action_space.low[2] == 0.85
+    assert emb.info.action_space.high[2] == 1.40
+    with pytest.raises(ValueError):
+        IsaacSimEmbodiment(action_mode="eef_abs", eef_workspace_limits=((0.0, 1.0),))

@@ -409,11 +409,12 @@ def Xform "r1_robot_description" (
                                                                 quatf xformOp:orient = (1, 0, 0, 0)
                                                                 float3 xformOp:scale = (1, 1, 1)
                                                                 # Vendor puts both left fingers at the same
-                                                                # (0, 0, 0.0895). Pinned where the right jaw's
-                                                                # fully-open -0.05 stop puts its own left finger -
-                                                                # keep this in step with physics.usda's
-                                                                # l_left_finger_joint localPos0.
-                                                                double3 xformOp:translate = (-0.05, 0, 0.0895)
+                                                                # (0, 0, 0.0895). Pinned where the right jaw sits
+                                                                # when fully open: -FINGER_TRAVEL = -0.02, so both
+                                                                # jaws show the same 39 mm gap. Keep this in step
+                                                                # with physics.usda's l_left_finger_joint
+                                                                # localPos0 and with r1.FINGER_TRAVEL.
+                                                                double3 xformOp:translate = (-0.02, 0, 0.0895)
                                                                 uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient", "xformOp:scale"]
 
                                                                 def Xform "left_finger_link" (
@@ -427,15 +428,25 @@ def Xform "r1_robot_description" (
                                                                     uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient", "xformOp:scale"]
                                                                 }
 
-                                                                def Xform "left_finger_link_1" (
+                                                                # Mirror of the right arm's left_finger_link_1: the
+                                                                # same measured fingertip box, so both jaws present
+                                                                # the same 17.5 mm contact face. Leaving the vendor
+                                                                # convex hull here would make the left pads 49 mm
+                                                                # apart while the right ones are 39 mm, and pinning
+                                                                # both jaws to the same stroke would then drive the
+                                                                # hulls through each other. Visual prim above is
+                                                                # untouched; purpose = guide keeps this out of the
+                                                                # render (handoff.md sections 67-69).
+                                                                def Cube "left_finger_link_1" (
                                                                     displayName = "left_finger_link"
-                                                                    instanceable = true
-                                                                    prepend references = @./instances.usda@</Instances/left_finger_link_1>
+                                                                    prepend apiSchemas = ["PhysicsCollisionAPI", "NewtonCollisionAPI"]
                                                                 )
                                                                 {
+                                                                    uniform token purpose = "guide"
+                                                                    double size = 1
                                                                     quatd xformOp:orient = (1, 0, 0, 0)
-                                                                    double3 xformOp:scale = (1, 1, 1)
-                                                                    double3 xformOp:translate = (0, 0, 0)
+                                                                    double3 xformOp:scale = (0.017485, 0.021633, 0.025)
+                                                                    double3 xformOp:translate = (-0.0082425, -0.0018165, 0.04518662)
                                                                     uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient", "xformOp:scale"]
                                                                 }
                                                             }
@@ -446,9 +457,9 @@ def Xform "r1_robot_description" (
                                                             {
                                                                 quatf xformOp:orient = (1, 0, 0, 0)
                                                                 float3 xformOp:scale = (1, 1, 1)
-                                                                # Mirror of l_left_finger_link; +0.05 matches
+                                                                # Mirror of l_left_finger_link; +0.02 matches
                                                                 # physics.usda's l_right_finger_joint localPos0.
-                                                                double3 xformOp:translate = (0.05, 0, 0.0895)
+                                                                double3 xformOp:translate = (0.02, 0, 0.0895)
                                                                 uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient", "xformOp:scale"]
 
                                                                 def Xform "right_finger_link" (
@@ -462,15 +473,18 @@ def Xform "r1_robot_description" (
                                                                     uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient", "xformOp:scale"]
                                                                 }
 
-                                                                def Xform "right_finger_link_1" (
+                                                                # Mirror of l_left_finger_link's Cube, x flipped to
+                                                                # [-0.5, +16.985].
+                                                                def Cube "right_finger_link_1" (
                                                                     displayName = "right_finger_link"
-                                                                    instanceable = true
-                                                                    prepend references = @./instances.usda@</Instances/right_finger_link_1>
+                                                                    prepend apiSchemas = ["PhysicsCollisionAPI", "NewtonCollisionAPI"]
                                                                 )
                                                                 {
+                                                                    uniform token purpose = "guide"
+                                                                    double size = 1
                                                                     quatd xformOp:orient = (1, 0, 0, 0)
-                                                                    double3 xformOp:scale = (1, 1, 1)
-                                                                    double3 xformOp:translate = (0, 0, 0)
+                                                                    double3 xformOp:scale = (0.017485, 0.021633, 0.025)
+                                                                    double3 xformOp:translate = (0.0082425, -0.0018165, 0.04518662)
                                                                     uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient", "xformOp:scale"]
                                                                 }
                                                             }
@@ -878,9 +892,17 @@ def Xform "r1_robot_description" (
                                                                 # over just the fingertip 25 mm keeps the pinch point
                                                                 # where the block is and lets the pads drop beside it.
                                                                 # Visual mesh untouched - it is the sibling prim above.
-                                                                # z range [0.0327, 0.0577] = last 25 mm of the pad;
-                                                                # x keeps this finger's own 43 mm span (centre +3 mm),
-                                                                # y the 30 mm thickness.
+                                                                # z range [0.0327, 0.0577] = last 25 mm of the pad.
+                                                                #
+                                                                # x/y are the *measured fingertip section*, not the
+                                                                # whole pad. The 43 mm width belongs to the pad root at
+                                                                # z 0..8; reusing it here put 25 mm of invisible wall
+                                                                # between the pads and the block, which is the gap seen
+                                                                # in the wrist views (handoff.md section 67). The tip
+                                                                # vertices give x [-16.985, +0.5] and y [-12.633, +9.0].
+                                                                # Narrowing the box also removes what used to limit the
+                                                                # jaw's opening, so FINGER_TRAVEL moved with it: see
+                                                                # section 68 before changing either number.
                                                                 # purpose = guide keeps it out of the rendered image.
                                                                 # A collision prim left at the default purpose is drawn
                                                                 # by the renderer, and with no material bound it comes
@@ -898,8 +920,8 @@ def Xform "r1_robot_description" (
                                                                     uniform token purpose = "guide"
                                                                     double size = 1
                                                                     quatd xformOp:orient = (1, 0, 0, 0)
-                                                                    double3 xformOp:scale = (0.043, 0.03, 0.025)
-                                                                    double3 xformOp:translate = (0.003, 0, 0.04518662)
+                                                                    double3 xformOp:scale = (0.017485, 0.021633, 0.025)
+                                                                    double3 xformOp:translate = (-0.0082425, -0.0018165, 0.04518662)
                                                                     uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient", "xformOp:scale"]
                                                                 }
                                                             }
@@ -924,8 +946,8 @@ def Xform "r1_robot_description" (
                                                                     uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient", "xformOp:scale"]
                                                                 }
 
-                                                                # Mirror of left_finger_link_1 above: same 25 mm fingertip
-                                                                # box, but this finger's own x span is centred on -3 mm.
+                                                                # Mirror of left_finger_link_1 above: same measured
+                                                                # fingertip section, x flipped to [-0.5, +16.985].
                                                                 def Cube "right_finger_link_1" (
                                                                     displayName = "right_finger_link"
                                                                     prepend apiSchemas = ["PhysicsCollisionAPI", "NewtonCollisionAPI"]
@@ -934,8 +956,8 @@ def Xform "r1_robot_description" (
                                                                     uniform token purpose = "guide"
                                                                     double size = 1
                                                                     quatd xformOp:orient = (1, 0, 0, 0)
-                                                                    double3 xformOp:scale = (0.043, 0.03, 0.025)
-                                                                    double3 xformOp:translate = (-0.003, 0, 0.04518662)
+                                                                    double3 xformOp:scale = (0.017485, 0.021633, 0.025)
+                                                                    double3 xformOp:translate = (0.0082425, -0.0018165, 0.04518662)
                                                                     uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient", "xformOp:scale"]
                                                                 }
                                                             }

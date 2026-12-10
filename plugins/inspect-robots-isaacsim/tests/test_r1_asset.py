@@ -12,10 +12,11 @@ run twenty minutes later:
     the jaw would walk sideways while closing and the TCP would move with it.
 
 The jaw numbers come from `scripts/probe_r1.py` (2026-12-03, headless, PhysX):
-the right jaw's pad gap grows 1:1 with the commanded stroke above ~25 mm and
-sits at `stroke - 51.7 mm`, so the vendor's 40 mm stroke ends at -11.7 mm - pads
-still overlapping, nothing graspable. The pad bodies are 45.6 mm wide, hence the
-constant. Keep these in sync with the probe rather than re-deriving them here.
+the right jaw's pad gap grows 1:1 with the commanded stroke and sits at
+`stroke - PAD_OVERLAP`. The overlap was 51.7 mm while the collision body was the
+whole 43 mm pad; it is now the measured 17.5 mm fingertip section, so the
+constant dropped to 3.7 mm. That 3.7 is derived rather than swept - re-run the
+probe before trusting the absolute opening (handoff.md section 68).
 """
 
 from __future__ import annotations
@@ -37,8 +38,9 @@ NOT_COPIED = {"MANIFEST.md5", "PROVENANCE.md"}
 
 #: Block edge the jaw has to clear, in metres: the real block is a 20 mm cube
 #: (`data_square_white_action_from_state`, 2 cm white square). The reference
-#: simulation placed a 45 mm cube instead; the current 48.3 mm gap clears both,
-#: but 20 mm is the bar that matters - it is what the robot actually grasps.
+#: simulation placed a 45 mm cube instead; the current 36.3 mm gap clears the
+#: 20 mm block, but 20 mm is the bar that matters - it is what the robot
+#: actually grasps.
 BLOCK = 0.020
 
 
@@ -122,11 +124,11 @@ def test_the_jaw_opens_wider_than_the_block(
     """A stroke that stops short of the block is a jaw that cannot close on it."""
     (left_lo, _), (_, right_hi) = limits
     stroke = right_hi - left_lo
-    gap = stroke - 0.0517
+    gap = stroke - 0.0037
     assert gap > BLOCK, (
         f"pad gap {gap * 1000:.1f} mm cannot take a {BLOCK * 1000:.0f} mm block "
-        f"(stroke {stroke * 1000:.1f} mm); this is the vendor's 40 mm limit "
-        "again — see the comment on r_left_finger_joint in physics.usda"
+        f"(stroke {stroke * 1000:.1f} mm); the joint limits in physics.usda were "
+        "probably re-copied from lerobot - see the comment on r_left_finger_joint"
     )
 
 

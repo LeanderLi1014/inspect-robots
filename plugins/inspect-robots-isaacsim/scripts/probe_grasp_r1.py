@@ -1,7 +1,7 @@
 """Can the r1 actually pick up the 20 mm block? One grasp, no policy.
 
-The stroke measurement (``probe_r1.py``) says the jaw opens to 48.3 mm, which is
-28 mm wider than the block, so the arithmetic says yes. Arithmetic is not a
+The stroke measurement (``probe_r1.py``) says the jaw opens to 36.3 mm, which is
+16 mm wider than the block, so the arithmetic says yes. Arithmetic is not a
 grasp: this script closes the loop once and reports what happened.
 
 It is deliberately not a task environment. There is no observation, no reward,

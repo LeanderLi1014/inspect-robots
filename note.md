@@ -1,36 +1,36 @@
-cd /media/li/1/inspect_robots/inspect-robots
-source .env        # 提供 DEEPSEEK_API_KEY
-/media/li/1/isaac6_env/bin/python plugins/inspect-robots-isaacsim/scripts/run_visual_llm.py --headless
+cd /media/li/1/inspect\_robots/inspect-robots
+source .env        # 提供 DEEPSEEK\_API\_KEY
+/media/li/1/isaac6\_env/bin/python plugins/inspect-robots-isaacsim/scripts/run\_visual\_llm.py --headless
 
-----------------------------
+***
 
-cd /media/li/1/inspect_robots/inspect-robots
-source .env        # 提供 DEEPSEEK_API_KEY
-/media/li/1/isaac6_env/bin/python plugins/inspect-robots-isaacsim/scripts/run_visual_llm_fixed.py --headless
+cd /media/li/1/inspect\_robots/inspect-robots
+source .env        # 提供 DEEPSEEK\_API\_KEY
+/media/li/1/isaac6\_env/bin/python plugins/inspect-robots-isaacsim/scripts/run\_visual\_llm\_fixed.py --headless
 
-----------------------------
+***
 
-cd /media/li/1/inspect_robots/inspect-robots
-source .env        # 提供 DEEPSEEK_API_KEY
-/media/li/1/isaac6_env/bin/python plugins/inspect-robots-isaacsim/scripts/view_assets.py
+cd /media/li/1/inspect\_robots/inspect-robots
+source .env        # 提供 DEEPSEEK\_API\_KEY
+/media/li/1/isaac6\_env/bin/python plugins/inspect-robots-isaacsim/scripts/view\_assets.py
 
+***
 
------------------------------
-cd /media/li/1/inspect_robots/inspect-robots/plugins/inspect-robots-isaacsim
-source /media/li/1/inspect_robots/inspect-robots/.env
-/media/li/1/isaac6_env/bin/python scripts/run_grasp_mug.py
+cd /media/li/1/inspect\_robots/inspect-robots/plugins/inspect-robots-isaacsim
+source /media/li/1/inspect\_robots/inspect-robots/.env
+/media/li/1/isaac6\_env/bin/python scripts/run\_grasp\_mug.py
 
+***
 
-----------------------------
-cd /media/li/1/inspect_robots/inspect-robots/plugins/inspect-robots-isaacsim && source /media/li/1/inspect_robots/inspect-robots/.env && /media/li/1/isaac6_env/bin/python scripts/run_general_task.py --task pour
+cd /media/li/1/inspect\_robots/inspect-robots/plugins/inspect-robots-isaacsim && source /media/li/1/inspect\_robots/inspect-robots/.env && /media/li/1/isaac6\_env/bin/python scripts/run\_general\_task.py --task pour
 
-----------------------------
+***
 
-cd /media/li/1/inspect_robots/inspect-robots/plugins/inspect-robots-isaacsim
+cd /media/li/1/inspect\_robots/inspect-robots/plugins/inspect-robots-isaacsim
 
-source /media/li/1/inspect_robots/inspect-robots/.env
+source /media/li/1/inspect\_robots/inspect-robots/.env
 
-/media/li/1/isaac6_env/bin/python scripts/run_general_task.py \
-  --task pour \
-  --video-out logs/pour_yaw_pitch_run11.mp4 \
-  --camera-video-out logs/pour_yaw_pitch_cam11.mp4
+/media/li/1/isaac6\_env/bin/python scripts/run\_general\_task.py \
+--task pour \
+\--video-out logs/pour\_yaw\_pitch\_run21.mp4 \
+\--camera-video-out logs/pour\_yaw\_pitch\_cam21.mp4

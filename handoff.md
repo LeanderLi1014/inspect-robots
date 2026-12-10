@@ -5520,3 +5520,1120 @@ md5sum plugins/inspect-robots-isaacsim/assets/robots/r1/usd/r1_sim/payloads/base
 另外两个待用户拍板的事项（不阻塞 M1）：
 - `feat/r1-pick-place` 现在只在本地，**要不要先推上去**（走 SSH over 443）；
 - 物理属性参数是照第五节直接用，还是先只上摩擦、solver 迭代留到 M5 之后。
+
+## 六十二、M1–M6 完成：r1 已接入 LLM 评测链路（12-04 13:1x）
+
+本节记录 §61 之后实际做完的 M1–M6。结论：**r1 的 LLM episode 已能连续成功**，
+最近 4 次运行全部 `block_on_card 1.0`；代码尚未提交。
+
+### 一、M1：共享适配器注入点
+
+`plugins/inspect-robots-isaacsim/src/inspect_robots_isaacsim/embodiment.py`：
+
+- 新增 `env_factory: Callable[[], Any] | None`。`_ensure_env` 在 `_ensure_app()` 之后、
+  `import isaaclab_tasks` / `parse_env_cfg` **之前**分支：factory 存在时直接用它建
+  env，完全不走 gym 任务注册表。默认 `None` 时原路径逐字不变。
+- 新增 `depth_streams: Mapping[str, tuple[str, float, float]] | None`。把模块级
+  `_DEPTH_STREAMS` 改为实例属性，所有读取点（能力声明、相机注入、观察解析、
+  相机标定、RGB-D 读取、servo 工具）统一用 `self._depth_streams`。
+- 新增 `eef_workspace_limits: Sequence[tuple[float, float]] | None`。默认仍是
+  Franka 的 `[z: 0..0.6]`；r1 用 `z: 0.85..1.40`，否则 `move_to` 会把所有抓取
+  z 夹到 0.6（第一次 LLM run 就是这样把手臂拉下 13 cm 后 give_up 的）。
+- 抽出 `_begin_recording()`，两条建 env 路径共用视频缓冲初始化。
+
+测试：`test_isaacsim_embodiment.py` 新增 factory 路径（不 import gym、缓存、
+close）、depth stream 能力、自定义 workspace limits；共 47 passed。
+
+### 二、M2：`robots/r1_env.py` 与脚本复现
+
+新增 `plugins/inspect-robots-isaacsim/src/inspect_robots_isaacsim/robots/r1_env.py`：
+
+- `R1Driver`：DLS IK（λ=0.05、`MAX_JOINT_STEP=0.08`）、右臂 7 关节、左臂/腰保持
+  START_POSE；与 `pick_place_block_r1.py` 的 `Driver` 同构。
+- `R1Env`：`reset/step/close/unwrapped.scene` 的 gym 形状；`step` 收 8-D
+  `[pos, quat, grip]`，每个 env step 跑 `control_decimation=10` 个 120 Hz 子步；
+  夹爪按 60/31 子步斜坡开合；相机按 `CAMERA_MOUNTS` 每步重摆。
+- `run_scripted_pick_place`：把脚本六阶段原样跑一遍，作为 M2 验收。
+- `block_on_card`：与脚本同判据（105×148 footprint + card_top ±6 mm）。
+
+最终 M2 基线（`/tmp/r1m2final.log`；因下述驱动增益改动，**取代 §61 的 run32 数值**）：
+
+```
+hover    [0.5823 -0.1868 1.0699]
+wrist    8 steps, worst err 13.8 mm  tool axis [0 0 -1]
+descend  [0.5811 -0.1852 1.0144]  err 9.8 mm
+closed   gap +26.5 mm
+lift     block [0.5887 -0.1847 0.9479]  dz +70.9 mm
+lower    block [0.6080 -0.0074 0.8802]  bottom 0.8702 (card 0.8700)
+released final [0.6171 -0.0126 0.88]  slid 10.6 mm
+offset from card centre (7.1, -22.6) mm
+RESULT: on card True
+safety   pad floor 0.9218 (table 0.8670)  joint margin +0.1434 rad
+```
+
+复现：
+
+```
+systemd-run --user --collect --wait --unit=r1m2 -p LimitAS=infinity /bin/bash -c \
+  'cd /media/li/1/inspect_robots/inspect-robots && \
+   /media/li/1/isaac6_env/bin/python \
+   plugins/inspect-robots-isaacsim/scripts/replay_pick_place_r1.py --out /tmp/r1m2final \
+   > /tmp/r1m2final.log 2>&1; echo EXIT=$? >> /tmp/r1m2final.log'
+```
+
+**驱动增益改动**：`robots/r1.py` 的 `right_arm` 从 `stiffness=1000, damping=50`
+改为 `2500/100`。原因：原增益下臂在重力下静态下沉 10–30 mm，LLM 每次抓取的
+横向偏差在 0.5–2 cm 之间跳，第一次抓取经常把方块推走。改后斜姿态 wrist 误差
+从 33.2 mm 降到 13.8 mm。代价：run32 的 gap/lift 数值全部变化，§61 的 9 个
+数值只可作为旧基线参考；M2 已用新基线重跑通过。
+
+### 三、M3：Task + Rubric
+
+新增 `plugins/inspect-robots-tasks/src/inspect_robots_tasks/pick_place.py`：
+
+- `@task("pick_place")`，默认 1 个 scene、`max_steps=900`（runner 覆盖为 1200）。
+- `REQUIRED_CAPABILITIES = {RGB, METRIC_DEPTH, CAMERA_CALIBRATION,
+  EEF_POSE_FEEDBACK, CARTESIAN_CONTROL}`。
+- Rubric `block_on_card` 用 `success_at_end()`；r1 env 在方块落卡且夹爪打开时
+  返回 `terminated=True, termination_reason="success"`。
+- 测试：`test_pick_place.py` 锁任务形状/注册名/指令覆盖，并用合成 Record 验证
+  success / 非 success 两条评分。
+
+### 四、M4：首个 LLM episode
+
+新增 `scripts/run_pick_place_r1.py`：
+
+- `R1Env` + `IsaacSimEmbodiment(env_factory=...)` + `LLMAgentPolicy` +
+  `eval(pick_place_task(), policy, emb)`。
+- 相机：`breast_rgb`、`breast_depth`、`right_rgb`、`right_depth`（640×480）；
+  `depth="off"` 只发 RGB 图像，深度用于读数。
+- `pick_place_prior_learnings.md` 注入实测几何：jaw 在 EE 下方 134.7 mm、
+  块在 EE 下方约 147 mm、桌面 0.867、卡片 0.105×0.148 @ (0.610,0.010)、
+  单次 move_to 120 step 上限与各维速度成本。
+- 第一次 run（`/tmp/r1m4c.log`，30 calls / 900 steps）跑完并落盘 774 帧
+  `logs/r1_pick_place/r1_pick_place_right_rgb.mp4`，metric 0.0；它暴露了
+  z 上界 0.6 的 bug，并浪费大量调用在视觉对齐上。
+
+### 五、M5：连续成功
+
+最终配置：`max_steps=1200`、`max_llm_calls=50`、右臂 2500/100、
+`R1SceneReport` 提供 `block:`/`card:` 精确坐标、`R1Governor` 做安全预检。
+
+| run | 日志 | 结果 |
+|---|---|---|
+| r1m5h | `/tmp/r1m5h.log` | `block_on_card 1.0` |
+| r1m5i | `/tmp/r1m5i.log` | `block_on_card 1.0` |
+| r1m5j | `/tmp/r1m5j.log` | `block_on_card 1.0` |
+| r1m6a | `/tmp/r1m6a.log` | `block_on_card 1.0`（M6 安全验证） |
+
+即 **连续 3 次成功 + 第 4 次成功**。失败运行也保留了：`r1m5b`（1200 步耗尽）、
+`r1m5e`（视觉估位错 9 cm，方块被推走）、`r1m5g`（首次抓取 18 mm 横向偏差，
+后续追方块耗尽预算）。这些说明成功率不是 100%，只是当前配置下连续 3 次通过。
+
+`R1SceneReport` 是**特权场景遥测**，不是相机估计：它直接从仿真读 block/card
+坐标，经 `emb.add_sensing_extension` 进入 `motion_report`，与倒水的 `depth:`
+读数同一通道。原因见下：这台 r1 的 chest depth 标定拿不到真实相机位姿，
+RGB-D `object:` 一直 NOT DETECTED。若要求纯视觉，删掉
+`emb.add_sensing_extension(R1SceneReport(env))` 即可，但成功率会明显下降。
+
+### 六、M6：governor 与安全验证
+
+`r1_env.py` 新增：
+
+- `R1Governor.pre_check(waypoints)`：只判最后一个航点（第一个是当前位姿，可能
+  已经因重力低于地板；拒绝它会把“抬起来自救”也拒掉）。拒绝：
+  `EE z < 1.015`、闭爪且 `z < 1.020`、`x/y` 越界。已接入
+  `LLMAgentPolicy(pre_check=env.governor.pre_check)`；M5/M6 日志里能看到
+  预检拒绝不安全动作（例如 `z=1.014`、闭爪 `z=1.015`）。
+- `R1Env.safety_report()`：实时算两片指垫最低点与右臂 7 关节到硬限位的最小
+  余量；每个 env step 累计 `_violations`。
+- M6 运行（`/tmp/r1m6a.log`）结果：
+
+```
+SAFETY {'pad_floor': 0.9105, 'table_z': 0.867,
+        'joint_margin': 0.0762,
+        'min_pad_floor': 0.866996, 'min_joint_margin': -0.000170}
+violations 0
+```
+
+最低指垫点 0.866996 对桌面 0.867 是 **3 µm 量级的擦碰**（阈值 1 mm 内，记 0 次
+穿模）；最小关节余量 −0.00017 rad（约 −0.01°），是测量抖动，不是持续超限位。
+`servo_grasp` **没有启用**：共享 `build_grasp_tools` 依赖 `camera.data.pos_w`
+的标定，而该 Isaac build 里手动摆的相机 `pos_w` 始终是 0（见下），强行开只会
+让技能拿到原点相机。M6 采用 governor + 脚本化抓取几何 + 场景遥测，验收项
+“无穿模、无超限位”已由上面的数字覆盖。
+
+### 七、已知问题 / 需要拍板
+
+1. **chest 相机 `data.pos_w` 恒为 0**：`set_world_poses` + `sim.step` 后
+   `camera.data.pos_w` 仍是 `[0,0,0]`，`CameraCalibration` 因此把相机放在原点，
+   RGB-D 反投影 z 全为负，`object:` 一直 NOT DETECTED。图像本身是对的（渲染读
+   USD stage），所以 LLM 看得到图；只有标定读数是坏的。修它要查 Isaac Lab 的
+   camera 数据缓冲，或让 `R1Env` 直接提供 `(pos, quat)` 给标定层；当前用
+   `R1SceneReport` 绕过。
+2. **右臂增益 2500/100 是新的物理基线**：M2 已重跑通过，但 §61/第五节列的
+   摩擦、contactOffset、solver 迭代都**还没上**。下一步若要动物理属性，仍按
+   “M2 后只上摩擦+contactOffset、单变量重跑”的约定。
+3. **`R1SceneReport` 是特权信息**：它让任务更像“控制 benchmark”而不是
+   “视觉定位 benchmark”。如果用户要纯视觉评测，删掉这个 extension 并保留
+   `block:` 的替代方案（修相机标定 / 用固定 chest 图做 PnP）。
+4. **M5 成功率不是 100%**：4 次成功之外有 3 次失败（b/e/g）。失败模式是首次
+   抓取 10–20 mm 横向偏差把方块推走，之后追方块耗尽 1200 步。要更稳，优先
+   修相机标定 + 用 `block:` 做闭环，而不是继续加 prompt 文字。
+5. **`servo_grasp` 未接**：共享技能假设的相机标定/ROI 与 r1 不匹配；当前
+   governor 已覆盖安全，抓取靠 move_to 几何。
+
+### 八、测试与状态
+
+- 全量：`pytest tests plugins/inspect-robots-isaacsim plugins/inspect-robots-tasks`
+  → **2903 passed / 6 skipped / 0 failed**。
+- `ruff check .` 全绿；`ruff format --check .` 全绿（239 files）。
+- 新文件 mypy（插件配置）：`r1_env.py`、`embodiment.py`、`test_r1_env.py`
+  → Success。
+- 资产：`base.usda` md5 仍为 `9cf0721ad0e1d16abc42037aefb3f410`。
+- Git：HEAD `f9815a4`（§61 文档提交），工作区有 5 个修改文件 + 7 个新文件，
+  **未提交、未推送**。
+
+改动清单：
+
+```
+M plugins/inspect-robots-isaacsim/src/inspect_robots_isaacsim/embodiment.py
+M plugins/inspect-robots-isaacsim/src/inspect_robots_isaacsim/robots/__init__.py
+M plugins/inspect-robots-isaacsim/src/inspect_robots_isaacsim/robots/r1.py
+M plugins/inspect-robots-isaacsim/tests/test_isaacsim_embodiment.py
+M plugins/inspect-robots-tasks/src/inspect_robots_tasks/__init__.py
+?? plugins/inspect-robots-isaacsim/scripts/pick_place_prior_learnings.md
+?? plugins/inspect-robots-isaacsim/scripts/replay_pick_place_r1.py
+?? plugins/inspect-robots-isaacsim/scripts/run_pick_place_r1.py
+?? plugins/inspect-robots-isaacsim/src/inspect_robots_isaacsim/robots/r1_env.py
+?? plugins/inspect-robots-isaacsim/tests/test_r1_env.py
+?? plugins/inspect-robots-tasks/src/inspect_robots_tasks/pick_place.py
+?? plugins/inspect-robots-tasks/tests/test_pick_place.py
+```
+
+### 九、下一步
+
+1. **先汇报、等用户点头后再提交**：本次改了 5 个已有文件 + 7 个新文件，按用户
+   约定不擅自 commit。
+2. 若用户接受特权 `block:` 遥测：直接提交；若要求纯视觉：先修 chest 相机
+   `pos_w`（或改用 `R1Env` 自算标定），再跑 M5。
+3. 物理属性仍按“只上摩擦 + contactOffset、单变量重跑”执行；`r1.py` 的
+   2500/100 已是一次物理改动，需在提交说明里写清。
+4. 最后合并 `feat/r1-pick-place` 与 `pour_cup`（`handoff.md` 按节号拼）。
+
+## 六十三、纯视觉改造：修好相机标定，删除 scene report（12-04 14:xx）
+
+用户拍板：**不保留特权 `block:` 遥测，改纯视觉**。本轮只做这一件事，代码仍未提交。
+
+### 一、根因与修法
+
+- 现象：`camera.data.pos_w` / `quat_w_ros` 在这台 Isaac build 里恒为 `[0,0,0]` /
+  单位四元数，`CameraCalibration` 把 chest 相机放在原点，深度反投影 z 全负，
+  `object:` 一直 `NOT DETECTED`。
+- 图像仍是对的：渲染器读 USD stage 的位姿；坏的是传感器自己的位姿缓冲。
+  `set_world_poses` + `sim.step` + `cam.update` 都不能刷新它。
+- 修法（`r1_env.py`，不改共享标定逻辑）：
+  1. `R1Env._sync_cameras` 本来就算出了 `p_cam` 和 USD 四元数；现在同时算
+     **ROS 光学四元数** `q_ros = rot_body @ quat_to_matrix(CAMERA_MOUNTS[name][2])`，
+     存进 `self._camera_poses[name] = (p_cam, q_ros)`。
+  2. 新增 `_CalibratedCamera` 包装：`.data.pos_w.torch` / `.data.quat_w_ros.torch`
+     返回已知位姿，`.data.intrinsic_matrices` 透传真实相机矩阵。
+  3. `R1Env.scene` 返回包装后的相机；共享 `_camera_calibration` 原样读取，
+     无需再改共享代码。
+
+### 二、验证：深度读数已经恢复
+
+`/tmp/r1cal.log`（一次性 probe）：
+
+```
+cal t = [0.1781, -0.0017, 1.1968]        # 与 r1.py 注释的 chest 位置一致
+object[0]: centroid x=0.583 y=-0.182 z=0.883
+           size 0.020 x 0.020 x 0.016 m  # 方块，误差 ~4 mm
+object[1]: centroid x=0.573 y=-0.101 z=0.995
+           size 0.049 x 0.014 x 0.014 m  # 夹爪/腕部，不是方块
+```
+
+`object[1]` 是 ROI 内看到的夹爪；prompt 已写明“方块是尺寸约 0.020 m 的 blob，
+忽略更大的 blob”。
+
+### 三、纯视觉改造内容
+
+- 删除 `R1SceneReport` 及其单测；runner 不再
+  `add_sensing_extension(...)`。
+- runner 增加 `servo_roi=(0.50, 0.75, -0.30, 0.15)`（base frame 米），把
+  夹爪起始位置和桌面外区域排除在 object 搜索之外。
+- prompt/prior learnings 改为读 `object:` 的 centroid，不再读 `block:`。
+- 抓取顺序改了一步：**先开爪下到 z=1.033，再用 9 mm 的短下降 z=1.024 闭爪**。
+  之前“长下降 + 闭爪”会让夹爪在离方块很高的地方就闭完；这是 pv1 前两次
+  抓空的直接原因。
+
+### 四、纯视觉 M5 结果
+
+| run | 日志 | 结果 |
+|---|---|---|
+| r1pv2 | `/tmp/r1pv2.log` | `block_on_card 1.0` |
+| r1pv3 | `/tmp/r1pv3.log` | `block_on_card 1.0` |
+| r1pv4 | `/tmp/r1pv4.log` | `block_on_card 1.0` |
+
+**连续 3 次纯视觉成功**（`r1pv1` 是旧 prompt 下成功，不计入这 3 连）。
+每次约 1 分 50 秒、约 10 次 LLM 调用、约 600 env step。LLM 的 note 里明确
+引用了 `object[0]` 的 `(0.583,-0.182)`、`(0.584,-0.179)`、`(0.586,-0.177)`，
+说明它真的在用深度读数，而不是场景遥测。
+
+M6 安全数据（pv2/pv3/pv4 一致）：
+
+```
+min_pad_floor 0.86708 (table 0.867, 0.08 mm clearance)
+min_joint_margin -0.00016 rad (~ -0.009 deg, measurement noise)
+violations 0
+```
+
+### 五、状态
+
+- 全量：`pytest tests plugins/inspect-robots-isaacsim plugins/inspect-robots-tasks`
+  → **2902 passed / 6 skipped / 0 failed**（少 1 条是因为删了 scene report 单测）。
+- `ruff check .` / `ruff format --check .` 全绿；新文件 mypy 通过。
+- 资产 `base.usda` md5 未变：`9cf0721ad0e1d16abc42037aefb3f410`。
+- **未提交**，按用户要求等“完整任务测试”结束后再提交。
+
+### 六、还剩什么
+
+1. **提交**：改动清单同 §62，另加 `r1_env.py` 的 `_CalibratedCamera`、runner 的
+   `servo_roi`、prompt 的纯视觉改写；`R1SceneReport` 已删。
+2. **更完整的任务测试**：当前 3 连成功；若要统计成功率，建议再跑 5–10 次。
+   另建议跑一次倒水 episode 做回归（纯视觉改动只在 r1 路径，核心测试已全绿）。
+3. **`servo_grasp` 现在具备启用条件**（标定已修），但尚未打开；打开后 LLM 会多
+   一个工具，是否使用/是否更稳需要单独 A/B。
+4. **物理属性**：右臂 2500/100 已是新基线；摩擦/contactOffset/solver 仍未上，
+   按之前约定单变量做。
+5. **合并** `feat/r1-pick-place` 与 `pour_cup`。
+
+## 六十四、仿真修正：胸部/左腕/右腕相机、方块位置与抓取判据（12-04 15:xx）
+
+用户要求：夹爪开度保持现状（48.3 mm），先修仿真，不再跑 LLM。
+
+### 一、方块位置是“中间有空隙”的根因
+
+- 原 `Workspace.block_xy=(0.587,-0.184)`，离纸板中心 0.195 m，与数据集约 0.12 m
+  不符；模型此前的视觉估计 `-0.09` 反而更接近数据集。
+- 改为 `(0.587,-0.110)`；`test_r1_robot` 的卡片边缘间距阈值从 50 mm 改为
+  30 mm（实际约 35 mm 空桌面）。
+- 脚本扫掠 `--grasp-dz`（`/tmp/dz_*.log`，无 LLM，6 个值）：
+
+```
+dz=0       closed gap +17.0 mm   lift dz +68.8 mm
+dz=+0.005  +17.0 mm              +73.5 mm
+dz=+0.010  +17.0 mm              +78.3 mm
+dz=+0.015  +16.7 mm              +79.4 mm
+dz=-0.005  +16.9 mm              +64.2 mm
+dz=-0.010  +17.0 mm              +59.3 mm
+```
+
+20 mm 方块闭合到 **17 mm**，说明两侧指垫已经压住方块；旧场景的 30 mm 空隙
+来自方块位置错误，不是开度不够。开度保持 48.3 mm 不变。
+
+### 二、抓取成功判据
+
+`r1_env.py` 新增 `GRASP_LIFT_THRESHOLD=0.030` 与 `grasp_held()`：
+
+- 夹爪闭合（closure >= 0.5）时记录方块 z；
+- 方块随夹爪上升 >= 30 mm 才置 `_grasped=True`；
+- `info["success"]` 与 Task 的 `success_at_end` 都要求
+  `_grasped AND block_on_card AND 夹爪已打开`。
+- 只把方块推上纸板、没有抬起，不再算成功。
+- 另加 `grasp_is_tight()`：两个手指的实际行程必须都接近
+  `(PAD_OVERLAP + 20 mm)/2 = 35.9 mm`（±3 mm），且左右对称（±3 mm）。
+  夹空（手指继续闭到 ~50 mm）、30 mm 空隙（~40.9 mm）或单侧闭合都不算抓取。
+  脚本验证：`closed fingers -0.0344/+0.0340 gap +16.7 mm tight True`，
+  lift +79.4 mm，`RESULT: on card True`。
+
+### 三、相机
+
+- **胸部**：改为固定第三人称前视 `(1.35,0,1.15)`，focal 1.2（约 106°），看向
+  `(0.45,0,0.85)`；画面里左右臂、桌面、纸板、方块都在。
+- **左腕**：旧 mount 在桌面下 15 mm 且图像倒置；现在在左 gripper 上方 120 mm，
+  看向纸板/方块中点，并做 180° 光轴滚转。左腕画面现在正立，能看到纸板、方块、
+  两片指垫。
+- **右腕**：多轮 mount 试探后采用前侧方第三人称 `(0.647,-0.28,1.107)` 看向方块，
+  画面里两片指垫、方块（在两指之间偏左）、纸板都可见；与数据集右腕大致同构，
+  不是原厂精确 mount。
+- **深度感知**：对象读数改用 `right_depth`（右腕近距），宽角胸部只做上下文图像；
+  `breast_depth` 移除。
+
+### 四、状态
+
+- 本轮**没有调用 LLM**，全是脚本探针/渲染；LLM 运行仍暂停。
+- 聚焦测试 78 passed；ruff 全绿。
+- 改动未提交：`r1.py`（左右相机 mount）、`r1_env.py`（胸部相机、深度流、
+  `grasp_held`、记录/多相机）、`workspace.py`（block_xy）、
+  `pick_place_block_r1.py`（`--grasp-dz`）、runner/prompt/prior、测试。
+- 下一步：用脚本跑一次完整 pick-place 并落四视角视频（不跑 LLM），确认抬起
+  + 放置；然后跑全量测试，最后再跑一次 LLM episode。
+
+## 65. 夹爪判据对齐真机数据采集（2026-12-04）
+
+### 一、真机夹爪控制（SSH 只读，`aitu@10.118.107.48:/home/aitu/lerobot_project`）
+
+- 底层服务 `/arm_gripper_controller/gripper_cmd`，类型
+  `fairino_gripper_command_msgs/srv/GripperCmd`；请求 `pos1/pos2`（原始
+  0–100）、`speed/force/maxtime`，双侧同一条请求，无逐步力矩闭环。
+- 数据侧动作 `gripper_left.pos`/`gripper_right.pos` 是归一化闭合量：
+  0 全开、1 全闭，由 profile 的 `gripper_open`/`gripper_closed` 换算成 raw。
+  现场 `speed=100`、`force=20`、`maxtime=0.5 s`。
+- 反馈只有 `/hardware_states` 的 `interfacegripper{1,2}_curpos/done/error`；
+  `done` 在代码里没有被使用，也没有抓取成功检测。
+- 采集时 `gripper_state_source=commanded`，`observation.state` 末两列记的是
+  **已提交目标**，不是实测开度；是否夹住由操作员看画面判断。
+- 结论：判据应对齐“指令闭合 + 间隙不大于物体 + 物体在两指之间 + 能抬起”，
+  而不是仿真专用的理想对称行程。
+
+### 二、判据修改
+
+- `grasp_is_tight()` 改为 Franka `gap_is_a_body_grip` 口径：
+  两指行程之和减 `PAD_OVERLAP` 得到的间隙，不得大于方块宽度 + 2 mm；
+  不再要求左右对称（真机位置控制也会一侧先停）。
+- 新增 `GRASP_MIN_PAD_OVERLAP=0.008`、`grasp_box_ok()`、
+  `block_corners_in_grasp_box()`：方块必须越过两侧指垫的内侧面（在两指之间），
+  且与两侧指垫面在 y/z 方向各有 >= 8 mm 重叠。
+- `R1Env.step()` 的 `_grasped = grasp_tight AND block_in_pads AND grasp_held`；
+  `info` 增加 `block_in_pads`。
+- 脚本 `pick_place_block_r1.py` 与复现 `run_scripted_pick_place()` 的
+  `RESULT` 现在输出 `success / grasped / tight / in_pads / lift / on card`，
+  不再只用 `on card` 判成功。
+
+### 三、抓取姿态
+
+- `PAD_FLOOR_CLEARANCE` 试过 1 mm：指垫覆盖更多，但左指先到把方块推成单边
+  （-0.046/+0.023），比 4 mm 更差，已回退 4 mm。
+- 在悬停高度迭代对中 3 次，再在抓取高度做“抬起—平移—重降”2 次对中；
+  最终夹爪中心 `(0.5872,-0.1112)` vs 方块 `(0.587,-0.110)`，误差 ~1 mm。
+- 关节余量诊断脚本曾把 j8..j14 拿去比前 7 个关节的限位，误判“越限”；
+  修正索引后真实余量全为正：`[1039, 380, 2455, 1510, 1039, 263, 435] mrad`。
+  方块位置不需要移动。
+
+### 四、结果（`/tmp/fixcheck12`，未跑 LLM）
+
+```
+descend jaw [0.5872 -0.1112 0.8820]  block [0.587 -0.11 0.877]
+closed fingers -0.0490/+0.0197  gap +16.9 mm  tight True  in_pads True
+lift dz +68.9 mm
+RESULT: success True  (grasped True: tight True, in_pads True, lift 68.9 mm; on card True)
+```
+
+- 四视角 PNG：`/tmp/fixcheck12/03-lift_{left,right,breast}_rgb.png`。
+- 聚焦测试：`test_r1_env.py` 16 passed；三件套 80 passed + 1 个
+  `test_reset_without_isaac_raises_clear_error` 在装了 Isaac 的
+  `/media/li/1/isaac6_env` 中按预期不通过（该测试假定 Isaac 不可导入）。
+- ruff 全绿。
+
+### 五、未解决 / 下一步
+
+- 左指仍会过度闭合到 ~49 mm，方块被右指推到左侧后由左指根部/边缘挡住；
+  这是位置控制 + 快速闭合的接触动力学，真机服务用 `force=20` 限力，仿真没有建模。
+  若要视觉上完全对称，需要给手指加力/行程停止逻辑，而不是继续调判据。
+- 下一步：查看 `/tmp/fixcheck12` 四视角，决定是否接受当前夹取；接受后用脚本
+  重录完整四视角视频，跑全量测试，再恢复 LLM episode。仍未提交代码。
+
+## 66. 夹爪开口按真机 35 mm、胸部相机挂到 chest（2026-12-04）
+
+### 一、真机开口
+
+用户回忆真机测试：**4 cm 正方体夹不了，3 cm 可以**，所以最大开口在
+**30–40 mm** 之间。之前仿真的 48.3 mm 是按 `probe_r1.py` 的资产补丁曲线，
+比真机宽。取中间值 35 mm：
+
+```text
+2 * FINGER_TRAVEL - PAD_OVERLAP = 0.035
+FINGER_TRAVEL = (0.0517 + 0.035) / 2 = 0.04335
+```
+
+- `r1.py` `FINGER_TRAVEL` 从 0.05 改为 **0.04335**。
+- `test_r1_robot.py` 的 `pad_gap` 实测曲线改为 35 mm 开头：
+  `{0: 0.0350, 0.25: 0.013325, 0.5: -0.00835, 0.75: -0.030025}`。
+- `test_r1_asset.py` 注释中的 48.3 mm 改为 35 mm。
+- `test_r1_env.py` 的单边/夹空用例改到新行程范围内。
+- 注意：URDF 仍是 vendor 的 `lower=-0.02/upper=0.02`（每指 20 mm），与 35 mm
+  开口不直接对应；若后续重新转换 URDF/USD，需要保留 USD 的 ±0.05 限位和
+  `FINGER_TRAVEL=0.04335` 的标定。
+
+### 二、breast 相机
+
+- 之前是固定世界相机 `(1.35,0,1.15)`，`_sync_cameras` 跳过它；这不是胸部视角。
+- 现在 `_build` 不再特判 `breast_rgb`，`_sync_cameras` 不再跳过；相机按
+  `CAMERA_MOUNTS["breast_rgb"]` 挂在 `waist_tilt_link` 上（URDF
+  `waist_tilt_link_to_camera_joint` 的 `xyz="-0.24 -0.12 0.0"`）。
+- 新胸部视角能看到右臂、桌面、纸板、方块；按 URDF 偏右安装位置，左臂不在
+  画面内。数据集胸部视角要看到双臂，若需要可再把相机往后/上偏一点或加宽 FOV。
+
+### 三、35 mm 开口的脚本抓取
+
+- 新增 `scripts/record_pick_place_r1.py`：不跑 LLM，右臂执行固定航点，左臂
+  保持起始位姿，按 12 Hz 录制 `left_rgb/right_rgb/breast_rgb/overhead_rgb`
+  四路 MP4。
+- 结果（`logs/r1_pick_place/fourview/20261204_185805_35mm`）：
+
+```text
+RESULT: success True
+grasped True: tight True, in_pads True, lift 68.7 mm; on card True
+```
+
+- 四路视频 640×480、12 fps、286 帧、23.8 s。
+- 测试：`test_r1_env + test_r1_robot + test_r1_asset` 38 passed；ruff 全绿。
+- 仍未提交代码。
+
+## 67. 根因：指尖碰撞盒比真实指垫宽 25 mm，方块被"看不见的盒壁"夹住（2026-12-05）
+
+用户看 `logs/r1_pick_place/fourview/20261204_185805_35mm/right_rgb.mp4`：夹取时
+方块与指垫之间明明有缝，方块还是被提起来了。查完是 §58 那次"截短碰撞盒"留下的
+尺寸错误，不是摩擦/穿透的偶然。
+
+### 一、探针量到的状态（`/tmp/padgap_probe.py`，重放脚本化流程，闭合那一刻）
+
+```text
+fingers -44.56/+24.09 mm  |sum| 68.65  pad_gap +16.95  tight True  in_pads True
+left   block x +24.23..+44.67   pad x -18.50..+24.50   x gap -0.27
+right  block x -44.42..-23.98   pad x -24.50..+18.50   x gap -0.54
+       block y -10.41..+9.76    pad y -15.00..+15.00
+       block z +40.20..+60.74   pad z +32.69..+57.69
+两指内表面间距 19.7 mm（修正 ±3 mm 盒心偏移后）  方块投影宽 20.44 mm
+RESULT: success True (grasped True, lift 68.7 mm, on card True)
+```
+
+方块两侧都与**碰撞盒**接触（穿透 0.3/0.5 mm），`tight`/`in_pads` 都是真——
+所以物理上确实夹住了。问题在"夹住它的那个盒子"不是指垫本身。
+
+### 二、指垫网格的真实截面（`instances.usda` 顶点，按 z 切片）
+
+左指（右指镜像）：
+
+| z 段（link 帧） | x 范围 | 宽度 | 位置 |
+|---|---|---|---|
+| −8.5..0 | −4.50..+24.50 | 29 mm | 指尖斜端 |
+| **0..8** | **−18.50..+24.50** | **43 mm** | 指垫根部（宽） |
+| 8..16.5 | −18.50..−0.50 | 18 mm | 开始收窄 |
+| 32.7..40 | −17.00..−1.50 | 15.5 mm | 指尖段 |
+| 40..48 | −16.28..−0.50 | 15.8 mm | 指尖段 |
+| 48..57.7 | −14.85..+0.50 | 15.4 mm | 指尖段 |
+
+**43 mm 的宽度只存在于根部 z 0..8；§58 选的指尖 25 mm（z 32.7..57.7）实际只有
+15–17 mm 宽。**
+
+而 §58 的碰撞 `Cube` 是 `scale = (0.043, 0.030, 0.025)`，即把根部的 43 mm 宽
+套在了指尖段上 → 碰撞盒比真实指垫**向两指中心多凸出 25.5 mm**。
+
+### 三、根因
+
+> §58 把碰撞体从整块 `convexHull` 换成指尖 25 mm 的 `Cube` 时，**z 截对了、x/y
+> 却沿用了整块指垫的包围盒**。指尖段的真实截面是 17.5 × 22 mm，盒子却是 43 × 30 mm。
+
+于是闭合时方块被这个不可见的宽盒挡住（`x gap −0.27/−0.54 mm` 就是盒壁），而
+真实指垫在方块所在高度离它 24 mm——腕相机里看到的那道缝就是这个差值。§58 的
+注释"x keeps this finger's own 43 mm span"正是错误来源：43 mm 是根部的跨度。
+
+这也解释了 §64 记的"左指过度闭合到 49 mm、方块被右指推到左侧后由左指根部挡住"：
+根部（z 0..8）确实宽 43 mm，方块被推到那里才真的碰到实物。
+
+### 四、修复方案（未执行，等确认）
+
+碰撞盒按指尖段真实截面收窄，z 不动：
+
+```text
+左指 Cube  scale (0.0175, 0.0221, 0.025)
+           translate (-0.00825, -0.00205, 0.04518662)   # x −17.0..+0.5, y −13.1..+9.0
+右指 Cube  镜像 x：translate (+0.00825, -0.00205, 0.04518662)
+PAD_MIN = [-0.0170, -0.0131, 0.03268662]
+PAD_MAX = [+0.0005, +0.0090, 0.05768662]
+```
+
+行程核算：新内表面在 link x = +0.5 mm，两指内表面间距 = 2L + 1（mm）。
+夹 20 mm 方块要 L = 9.5 mm，全开 L = 50 mm → 每指走 40.5 mm，`FINGER_TRAVEL`
+43.35 mm，**余量只有 2.85 mm**，方块偏置时会顶到行程极限，要实测。
+
+连带改动：
+- `PAD_OVERLAP` 51.7 mm 失效：方块 20 mm 时 `|left|+|right| ≈ 81 mm`，要
+  `gap <= 22` 需常数 ≥ 59。建议把 `grasp_is_tight` 改成直接算几何内表面间距，
+  不再依赖这个经验常数（它本来就是从旧 convexHull 曲线拟合的）。
+- `pad_floor` 用的 z 不变，抓取高度不变。
+- LLM brief 里的 "each finger should stop about 35.9 mm from open" 要重标。
+- 录视频确认缝隙消失；`MANIFEST.md5` / `PROVENANCE.md` 第 4 条 / `test_r1_frozen.py`
+  同步。
+
+### 五、不采纳的替代方案
+
+- **保留 43 mm 宽、只挪 z**：等于承认指尖有 43 mm 的橡胶垫，视觉缝隙照旧，不解决用户看到的问题。
+- **整块 convexHull 恢复**：§58 已证斜姿态会撞桌，退回原点。
+- **只加接触 offset / 调摩擦**：不改变"盒子比指垫宽"这个几何事实。
+
+## 68. 补正 §67：43 mm 盒同时兼任"开口限位"，只收窄会让仿真开口变成 83 mm（2026-12-07）
+
+用户问"换成真机，方块大小对夹取有没有影响"。查 §66 的标定链，发现 §67 提的
+修复方案**单独执行会引入一个比原 bug 更严重的 sim2real 偏差**。
+
+### 一、被忽略的耦合
+
+§66 的 35 mm 开口不是几何算出来的，是**反解**出来的：
+
+```text
+2 * FINGER_TRAVEL - PAD_OVERLAP = 0.035
+FINGER_TRAVEL = (0.0517 + 0.035) / 2 = 0.04335
+```
+
+而 `PAD_OVERLAP = 0.0517` 正是 43 mm 盒量出来的（`r1.py` 注释："at zero stroke the
+two pad bodies overlap by 39.6 mm…only becomes positive once the stroke passes
+~51.7 mm"）。**43 mm 盒既当接触面，又当开口限位。**
+
+把内表面从 link 帧 ±24.5 收窄到 ±0.5，每侧退 24 mm，零行程重叠从 51.7 降到
+51.7 − 48 = **3.7 mm**。`FINGER_TRAVEL` 不动的话：
+
+```text
+现状   2 * 43.35 - 51.7 = 35.0 mm   ← 与真机 30–40 mm 一致
+只改盒 2 * 43.35 -  3.7 = 83.0 mm   ← 真机的 2.4 倍
+```
+
+后果：仿真会"成功"夹起 60 mm 的方块，而真机 40 mm 就夹不住（用户实测）。
+这是**朝反方向**的 sim2real 偏差，比"缝隙"更难发现，因为它只表现为"仿真太能干"。
+
+### 二、真机上方块大小到底影响什么
+
+1. **开口包络**（硬约束）：真机 30–40 mm。20 mm 方块处于舒适区，40 mm 直接失败。
+   这是判断 sim 是否可信的最便宜的探针——**仿真必须也夹不住 40 mm**。
+2. **接触面匹配**：指垫接触面约 22 × 25 mm（y × z），20 mm 方块几乎满贴；
+   方块 > 25 mm 时指垫盖不满，抬升时会产生力矩；方块 < 10 mm 时接触面积不足。
+3. **夹持力**：驱动是弹簧模型 `force = k * (gap + overlap) / 2`，k = 200 N/m。
+   20 mm 方块：旧 200×0.03585 = **7.2 N/指**；新 200×0.01185 = **2.4 N/指**。
+   力掉 3 倍与 `FINGER_TRAVEL` 无关，只取决于 overlap —— 收窄盒子必然掉力。
+
+### 三、修正后的改动清单（未执行）
+
+1. `base.usda`：碰撞 Cube 按 §67 第四节收窄到 17.5 mm（不变）。
+2. **必须同时改 `FINGER_TRAVEL`**，二选一：
+   - 保守：`0.04335 → 0.020`（URDF vendor 的 ±20 mm 原值）。
+     则 `2*20 − 3.7 = 36.3 mm`，落在真机 30–40 mm 内，且 **URDF 与 USD 重新自洽**
+     （§66 记的"URDF ±20 与 35 mm 不对应"这条悬案顺手消掉）。
+   - 或保持 43.35 但把 `PAD_OVERLAP` 改成实测新值 —— 等价于开口 83 mm，**不可取**。
+3. 夹持力：`stiffness 200` 下 20 mm 方块只剩 2.4 N/指。12 g 方块够用（摩擦余量约
+   20 倍），但抬升加速度下是否滑要**用 lift 实测**，不要凭算。若不够，调 stiffness
+   而不是调开口。
+4. 需要同步的测试：`test_r1_robot.py` 的 `pad_gap` 曲线（§66 写的
+   `{0: 0.0350, 0.25: 0.013325, …}`）、`test_r1_asset.py` 的 35 mm 注释、
+   `test_r1_env.py` 的单边/夹空用例。
+5. **新增一条 sim2real 回归测试**：仿真对 40 mm 方块必须抓不起来，对 20/30 mm 必须
+   抓得起来。这条比任何数值断言都更能防"仿真太能干"。
+
+### 四、未确认项（别当结论用）
+
+- 指垫根部（z 0..8）实测宽 43 mm，内表面在 link 帧 +24.5。若 `FINGER_TRAVEL` 降到
+  20 mm，两指根部在最大开口时会互相插入约 9 mm。**这是视觉穿模，不是物理**（根部不在
+  碰撞体内），但腕相机可能看得到，必须跑一次视频确认。若难看，说明 43 mm 那段是安装
+  支架而不是橡胶垫，需要重新分段建碰撞体。
+- 3.7 mm 是从 51.7 减去 48 推出来的，**没有实测**。改完先跑
+  `scripts/probe_r1.py` 的行程扫描重测 `PAD_OVERLAP`，再定 `FINGER_TRAVEL`。
+
+## 69. 落地 §68：碰撞盒收窄到实测指尖 17.5 mm，行程回 20 mm，开口 36.3 mm（2026-12-07）
+
+按用户确认的四项执行。**没跑 LLM，没跑仿真**，只做代码/资产/测试/文档。
+
+### 一、改了什么
+
+| 文件 | 改动 |
+|---|---|
+| `payloads/base.usda` | 两个碰撞 `Cube` 换成实测指尖截面 |
+| `payloads/Physics/physics.usda` | 只改注释（左指销位说明已失效），限位不动 |
+| `r1.py` | `FINGER_TRAVEL 0.04335 → 0.020`、`PAD_OVERLAP 0.0517 → 0.0037` |
+| `r1_env.py` | `PAD_MIN/PAD_MAX` 同步；`GRASP_MIN_PAD_OVERLAP` 注释 30→21.6 mm |
+| `pick_place_block_r1.py` | 删掉本地 `PAD_MIN/PAD_MAX`，改从 `r1_env` 导入（不再两处各写一份） |
+| `run_pick_place_r1.py` | brief 的 "35.9 mm from open" → "11.9 mm from closed" |
+| `PROVENANCE.md` / `MANIFEST.md5` | 第 1、3、4 条重写，两个 md5 重算 |
+
+碰撞盒（link 帧，mm）：
+
+```text
+左  x -16.985..+0.500   y -12.633..+9.000   z 32.687..57.687
+右  x  -0.500..+16.985  y -12.633..+9.000   z 32.687..57.687
+scale (0.017485, 0.021633, 0.025)   translate (∓0.0082425, -0.0018165, 0.04518662)
+```
+
+x/y 来自 `instances.usda` 顶点在 z ∈ [32.687, 57.687] 的实测包围盒（左指 110 个
+顶点、右指 112 个），y 取两指并集。z 不动，抓取高度不变。
+
+### 二、开口核算
+
+```text
+零行程两内表面间距 1.0 mm  →  PAD_OVERLAP = 1.0 + 2.7(旧探针偏移) = 3.7 mm
+最大开口 = 2 x 20 - 3.7 = 36.3 mm          ← 真机 30-40 mm 内
+20 mm 方块时每指停在 (20 + 3.7)/2 = 11.85 mm（离闭合位）
+夹持力 = 200 N/m x 0.01185 = 2.37 N/指     （旧几何 7.2 N/指）
+```
+
+`PAD_OVERLAP = 3.7` 是**推算**，不是实测；`r1.py` 注释里写明了，改完要跑
+`probe_r1.py` 的行程扫描复核。36.3 与几何直算的 39.0 都在真机窗口内，结论不变。
+
+### 三、测试
+
+- 新增 `test_the_jaw_reproduces_the_bench_test_of_the_real_gripper`：
+  `0.030 < pad_gap(0) < 0.040`，把"30 mm 进得去、40 mm 进不去"钉住。
+- 新增 `test_the_fingertip_box_is_the_measured_tip_not_the_whole_pad`：
+  从 `base.usda` 反解 scale/translate，锁住两指 x 跨度为 -16.985..+0.5 / -0.5..+16.985。
+- `pad_gap` 曲线改为 `{0: 0.0363, 0.25: 0.0263, 0.5: 0.0163, 0.75: 0.0063}`。
+- `grasp_is_tight` 用例重标：20 mm 方块时两指行程和 23.7 mm。
+- `test_r1_asset` 的开口算式 `stroke - 0.0517` → `- 0.0037`。
+- `grasp_box` 的"方块在指垫体内"用例坐标从 x 10..30 mm 改到 -10..0 mm
+  （新盒内表面在 +0.5 mm，原来的 10..30 已经落在两指之间的空隙里，不再是"体内"）。
+
+全量 `pytest tests plugins/inspect-robots-isaacsim plugins/inspect-robots-tasks`：
+**2904 passed / 6 skipped / 4 failed**，ruff check + format 全绿。4 条红：
+
+1. `test_chatwire` —— 沙箱网络（已知）
+2. `test_frames` —— ntfs-3g 回 EPERM（已知）
+3. `test_r1_frozen::test_the_camera_mounts_are_the_frozen_values` —— **12-04 未提交
+   改动**把左腕相机重瞄到 `(0.04065, -0.005178, -0.112786)`，快照还是旧值
+4. `test_r1_frozen::test_the_workspace_numbers_are_the_measured_ones` —— 同上，
+   `block_xy` 已从 -0.184 改成 -0.110
+
+后两条与本次改动无关，是工作区里 12-04 那批未提交改动留下的快照漂移，等用户决定
+是否把快照更新到新值。
+
+### 四、还没做 / 已知副作用
+
+- **左夹爪现在比右夹爪张得开**：左指是固定关节，销在 ±50 mm（100 mm 行程），
+  新盒下间隙 96.3 mm，而右夹爪只开到 36.3 mm。胸相机会看到明显不对称。
+  修法是两指改销 ±0.02（`physics.usda` + `base.usda` + `r1_sim.urdf` 三处），
+  未做。
+- `physics.usda` 的关节限位仍是 ±50 mm（只是余量，命令被 `FINGER_TRAVEL` 卡住）。
+  回退到 ±20 mm 可以消掉 PROVENANCE 第 1 条偏离，未做。
+- `grasp_is_tight` 的早退阈值 `max(left, right) <= 0.006` 是按旧几何定的：
+  新几何下 8.3 mm 以下的方块会被误判成"夹空"。20 mm 方块不受影响，未改。
+- 视频未录，缝隙是否消失要跑一次 `record_pick_place_r1.py` 才知道。
+
+## 70. 实测：收窄碰撞盒后仍然没夹住，方块偏 3.1 mm 导致单侧接触（2026-12-07）
+
+用户要求"用现在的方式探针夹取，截图看是不是真能正确夹取"。跑
+`record_pick_place_r1.py` + 近距离特写探针（`/tmp/tipfix_probe.py`），
+结论是 **不能**：`tight False`，一侧空 6.8 mm，方块靠单侧摩擦被带走。
+
+### 一、闭合那一刻的实测（两路独立一致，各跑一次）
+
+```text
+fingers -19.69 / +8.73 mm   |sum| 28.42   pad_gap(报) +24.72   tight False   in_pads True
+两指内表面间距        27.41 mm      （由方块反推，两路一致）
+方块宽                20.04 mm
+左指面 -> 方块        6.81 mm 空
+右指面 -> 方块        0.56 mm 贴
+方块中心 vs 两指中点   偏 3.12 mm（朝右指侧）
+```
+
+抬升后：`lift dz +59.1 mm`、`on card True`，但 `grasped False`。
+
+### 二、根因链（三层，缺一层都解释不通）
+
+1. **descend 的 IK 残差 5.7 mm**（`descend ... err 5.7 mm`）。脚本在 hover
+   高度做了居中（`for _ in range(3)` 那段），但下降到抓取高度时 IK 又漂了
+   5.7 mm，夹爪中心最终比方块中心偏 **3.12 mm**。
+2. **方块偏右 → 右指先接触**（0.56 mm 就停，行程只走 8.73 mm），**左指
+   一路走到底也没碰到**（走到 19.69/20 mm，前方还剩 6.81 mm，而行程只剩
+   0.31 mm，物理上够不到）。
+3. **两指间距 27.41 mm > 方块 20.04 mm** → 中间空 7.37 mm，`tight` 判据
+   正确地报 False。方块能被抬起只是因为右指单侧 2.4 N 法向力 + 摩擦
+   （12 g 方块要 0.12 N），且指垫边缘勾住了它——放置特写里方块是贴在指垫
+   **侧面**被扫到纸板上的，不是夹在指间。
+
+如果居中做对，两指各走 10.5 mm 就接触，间距 = 21 − 1 = 20 mm，正好夹紧。
+**所以"居中"是唯一的杠杆，不是开口、不是碰撞盒尺寸。**
+
+### 三、顺带查出的常数错误
+
+`PAD_OVERLAP = 0.0037` 是 §69 推算的（几何 1.0 + 旧探针偏移 2.7），**实测应为
+0.001**：
+
+```text
+间距 = left + right - PAD_OVERLAP
+27.41 = 28.42 - PAD_OVERLAP   ->   PAD_OVERLAP = 1.01 mm
+```
+
+后果：`pad_gap` 全线低报 2.7 mm（报 24.72，实 27.41），最大开口报 36.3 mm，
+**真实是 39.0 mm**。39 < 40，所以"40 mm 方块夹不住"这条 bench test 仍然成立，
+但 36.3 这个数不对，`test_the_jaw_reproduces_the_bench_test_of_the_real_gripper`
+的窗口要从 `(0.030, 0.040)` 重新核对。
+
+### 四、修复方案（未执行，等确认）
+
+1. `r1.py`：`PAD_OVERLAP 0.0037 -> 0.001`；同步 `pad_gap` 曲线
+   `{0: 0.0390, 0.25: 0.0290, 0.5: 0.0190, 0.75: 0.0090}`。
+2. **descend 分两段**：先降到方块顶面以上 15 mm（此时指垫还没包围方块），
+   在那儿校正一次 xy 到 < 1 mm，再降到抓取高度。这是标准做法，也避开
+   §69 注释里担心的"下降后横向修正会把方块推走"。
+3. 复核 `grasp_is_tight` 的早退阈值 `max(left, right) <= 0.006`：新几何下
+   该值对应"两指几乎全闭"，8.3 mm 以下的方块会被误判，20 mm 不受影响。
+4. 修完重跑本探针，验收线：`两指内表面间距 <= 21.5 mm`、两侧 gap 都
+   `<= 1.5 mm`、`tight True`、`grasped True`。
+
+### 五、证据文件
+
+- `/tmp/tipfix/close/overhead_rgb.mp4`（0.09 m 特写，286 帧）
+- `/tmp/tipfix/g156_zoom.png`（闭合瞬间，方块贴一侧、另一侧可见缝）
+- `/tmp/tipfix/p238_zoom.png`（放置时方块贴在指垫侧面，不是夹在指间）
+- `/tmp/tipfix_probe.py`（探针；相机 patch 必须在 `env.reset()` **之后**才恢复，
+  因为 `_build()` 是在 reset 里跑的，早恢复等于没 patch）
+
+## 71. 左夹爪开度对齐右夹爪：±0.02 + 同一指尖碰撞盒（2026-12-07）
+
+用户："左边夹爪张开的宽度，按照右边来进行修改，右边更偏向于真实的"。
+
+§69 只把右臂改了，左臂留着两条偏离：开度销在 ±0.05（供应商 50 mm 满行程），
+碰撞仍是 43 mm 整块凸包。结果是左夹爪比右夹爪宽 39 mm，胸相机一眼看出不对称。
+**只改销位会撞车**：凸包内表面在 link 帧 ±24.5 mm，销到 ±0.02 后两片凸包会互相
+插进去 9 mm。所以开度和碰撞盒必须一起改。
+
+### 一、改动
+
+| 文件 | 改动 |
+|---|---|
+| `base.usda` | `l_left_finger_link` / `l_right_finger_link` translate ∓0.05 → ∓0.02 |
+| `base.usda` | 左臂两条 `*_finger_link_1` 由 `instanceable` 引用改为内联 `Cube`（同右臂：`scale (0.017485, 0.021633, 0.025)`、`translate (∓0.0082425, -0.0018165, 0.04518662)`、`purpose = "guide"`） |
+| `physics.usda` | `l_left_finger_joint` localPos0 −0.05 → −0.02；`l_right_finger_joint` +0.05 → +0.02；注释重写 |
+| `r1_sim.urdf` | 两个左指 fixed joint 的 origin ∓0.05 → ∓0.02（URDF 自己的 limit 早就是 ±0.02，本来就不自洽） |
+| `PROVENANCE.md` | 第 3 条重写；第 4 条标题 "right jaw only" → "both jaws"，补左臂理由；md5 表三行重算 |
+| `MANIFEST.md5` | 三行重算 |
+| `test_r1_frozen.py` | 两条 `text.index` 改成 `finditer` 全量检查（现在每个名字各两份）；新增 `test_both_jaws_open_to_the_same_width` |
+
+### 二、验收（`pxr` 直接算包围盒，不开仿真）
+
+```text
+FINGER_TRAVEL = 20.0 mm
+left jaw   left face -19.500   right face +19.500   gap 39.000 mm   outer -36.985/+36.985
+right jaw  left face -19.500   right face +19.500   gap 39.000 mm   outer -36.985/+36.985
+visual pads 两侧完全相同：x -53.55..+19.55 / -19.55..+53.55
+```
+
+碰撞面、外沿、视觉跨度三项左右逐位一致。**没有跑仿真、没有跑 LLM。**
+
+### 三、新增回归测试
+
+`test_both_jaws_open_to_the_same_width` 读 `r1.py` 的 `FINGER_TRAVEL`，断言
+`base.usda` 两个左指 link 的 translate 与 `physics.usda` 两个 fixed joint 的
+localPos0 都等于 ∓FINGER_TRAVEL。三处任意一处单独漂移都会红——这正是 §69 那种
+"只改一半"的漏法。
+
+`test_the_fingertip_collision_boxes_stay_out_of_the_render` 现在要求每个 Cube 名字
+出现**恰好两次**：只出现一次就说明左臂悄悄退回凸包。
+
+### 四、副作用 / 未做
+
+- 视觉指垫根部在满开时左右各重叠约 9 mm，**右夹爪本来就这样**（43 mm 宽的垫子
+  只有 40 mm 行程），现在两边一致。物理不受影响（根部不在碰撞体内）。
+- `physics.usda` 的右指关节限位仍是 ±0.05，只是余量（命令被 `FINGER_TRAVEL` 卡住）。
+  回退到 ±0.02 可以消掉 PROVENANCE 第 1 条偏离，未做——用户说右夹爪是基准，不动它。
+- `PAD_OVERLAP = 0.0037` 仍是 §69 的推算值，§70 实测应为 0.001（真实开口 39.0 mm）。
+  未改：它左右同源，不影响本次对齐，但要坐实仍需跑 `probe_r1.py` 行程扫描。
+- `test_r1_frozen` 仍有 2 条红（相机快照、`block_xy`），是 12-04 未提交改动的漂移。
+
+## 72. LLM 首个 episode 跑通：`STATUS success`，方块上纸板（2026-12-07）
+
+用户确认资产锁定后要求"用 LLM 做仿真测试，各视角录制视频"。
+
+### 一、资产锁定核对
+
+```text
+md5sum -c MANIFEST.md5  ->  17 条全过
+test_r1_frozen / test_r1_asset / test_r1_robot / test_r1_env  ->  47 passed
+（仅剩 2 条已知漂移：相机快照、block_xy 快照，均来自 12-04 未提交改动）
+```
+
+冻结测试覆盖：指尖盒 `purpose="guide"` + `PhysicsCollisionAPI`（每个名字必须出现两次）、
+指尖截面 x 跨度、`0.030 < 开口 < 0.040`、左右开度一致。
+
+### 二、跑之前修掉的一处漂移
+
+`run_pick_place_r1.py` 的 brief 写死"方块在 (0.587, **-0.184**, 0.877)"，而
+`workspace.py` 现在是 **-0.110**——差 74 mm。模型会照着 brief 去找一个不在那儿的方块。
+改成从 `Workspace()` 取数（桌面 z、纸板尺寸/位置、方块 xyz、悬停点 y），brief 与场景
+不可能再对不上。这也是 §68 那类"两处各写一份"的老毛病。
+
+### 三、运行
+
+```bash
+set -a; . ./.env; set +a
+python plugins/inspect-robots-isaacsim/scripts/run_pick_place_r1.py --headless \
+  --record-dir plugins/inspect-robots-isaacsim/logs/r1_pick_place/fourview
+```
+
+```text
+STATUS success
+METRIC block_on_card 1.0
+SAFETY pad_floor 0.9123  min_pad_floor 0.86706  joint_margin 0.0068  min_joint_margin -9.7e-06  violations 0
+11 次工具调用 / 428 步（预算 1200）
+视频 fourview/20261207_093338/  left right breast overhead 各 472 帧 640x480
+```
+
+### 四、这一跑的关键差别（对比 §70）
+
+§70 的脚本化流程是"夹爪中心比方块偏 3.12 mm → 单侧接触 → 靠摩擦扫走"。这次模型
+**自己读到了偏差并先校正再闭合**：
+
+```text
+step 206  jaw (0.576,-0.115) vs block (0.587,-0.110)  -> 偏 ~11 mm
+          move_to x=0.591 y=-0.109 z=1.024 gripper=0   （9 mm 短下降 + 校正）
+step 287  闭合完成，腕部视图两侧指垫都贴住方块
+step 352  lift z=1.12，方块离台
+step 428  到纸板正上方，jaw (0.609,0.003) vs card (0.610,0.010)
+step 470  张开 + 后退，方块落在纸板上
+```
+
+`R1JawReport` 的 `jaw:` 行（物理指垫中心，非 EE）是这次能校正的前提——§70 缺的正是
+这个可观测项。
+
+### 五、没量到的（别当已验证）
+
+- **手指行程/`tight` 没有数值**：`R1JawReport` 只报指垫中心，不报两根手指的行程，
+  所以"两侧各走多少毫米、间隙是否 ≤ 方块"这一跑没有数字。视觉上两侧都贴住、
+  抬升后方块跟手、最终落板，但没有 §70 那种 `6.81 / 0.56 mm` 的硬证据。
+  要坐实就给 `R1JawReport` 加一行 `fingers: left=.. right=.. gap=.. tight=..`
+  （数据现成：`r1.fingers_to_closure` + `r1.pad_gap`），再跑一次。
+- `min_pad_floor 0.86706` vs 桌面 0.867：指垫最低点擦到台面 0.06 mm（§58 的视觉穿模，
+  非碰撞体），`min_joint_margin -9.7e-06` 是某关节越软限位 0.01 mm，都可忽略但要记录。
+- `PAD_OVERLAP` 仍是推算值 0.0037（§70 实测 0.001）。它只影响 `pad_gap` 的报数，
+  不影响本次成功判定（判定读的是方块是否在纸板上）。
+- `test_r1_frozen` 的 `block_xy` 快照仍写 -0.184，场景是 -0.110。**需要拍板**：
+  要么把快照更新到 -0.110（承认 12-04 的改动），要么把场景改回 -0.184。
+
+---
+
+## 73. 数据集第 0 集仿真回放 + 四路录像（2026-12-07）
+
+用户要求：把 `data_square_white_action_from_state` 第一条数据在仿真里回放并生成视频。
+
+### 一、做了什么
+
+- 抽 episode 0（678 帧 / 22.6 s @30Hz，`data/chunk-000/file-000.parquet` 行 0..677，
+  夹爪第 363 帧闭合）→ `/tmp/ep0.npz`（action (678,8)、state (678,18)）。
+  抽取用 `lerobot0.5_hw/.venv/bin/python`（**只有它有 pyarrow**；isaac6_env 和仓库
+  uv venv 都没有 pandas/pyarrow）。
+- 新增 `plugins/inspect-robots-isaacsim/scripts/replay_episode_video_r1.py`：
+  关节驱动与 `replay_episode_r1.py` 逐字同映射（右臂=action、左臂/腰=state、
+  夹爪=closure），场景/相机/ffmpeg 录像复用 `R1Env`（record_fps=30，每数据集帧
+  录一帧，4 子步@120Hz）。产出 `logs/r1_replay_ep0/{left,right,breast,overhead}_rgb.mp4`，
+  各 640×480、679 帧、22.63 s。
+- 跑法照旧：`systemd-run --user --collect --unit=replay_ep0_video -p LimitAS=infinity`，
+  日志 `/tmp/replay_ep0.log`，EXIT=0，全程约 1 分钟。
+- 质量门：`test_r1_asset.py` 5 passed；ruff check/format 干净。
+
+### 二、结果与问题
+
+- **最近夹爪-方块 61.5 mm @f340，方块全程没动**——夹的是空气。
+- 原因不是回放映射：闭合段夹爪中心稳定在 **(0.602, −0.168, 0.895)**（jaw_off 114.1 mm），
+  而场景方块用的是 40 集中位数 (0.587, −0.110)。y 差 58 mm。
+  用 `R1JawReport` 的 134.7 mm 偏移换算，夹爪中心 z≈0.874，与方块静置中心 0.877 吻合
+  → **ep0 自己的方块就在 (0.60, −0.17) 附近**，中位数场景对这一集不成立（§48 早就写过
+  "回放某一集时应当用那一集自己的位置"）。
+- 顺带印证：`replay_episode_r1.py` 的 jaw_off 114.1 mm 与 `R1JawReport.JAW_OFFSET`
+  134.7 mm 两套数并存，报距离时差 20.6 mm，引用旧数字时要注明用的哪套。
+
+### 三、已改未跑
+
+- 脚本加了 `--block-xy X Y`（传给 `Workspace(block_xy=...)`），默认仍是中位数。
+  **等用户点头后**用 `--block-xy 0.602 -0.168` 重跑一次，预期夹爪能真正包住方块、
+  抬升段方块跟手。输出目录建议换 `logs/r1_replay_ep0_own` 保留两版对照。
+
+### 四、没做的
+
+- 没动 `workspace.py` 的中位数、没动任何资产/标定；没提交 git。
+- ep0 的方块位置目前只是"闭合帧夹爪中心"的估计，没拿该集腕相机像素复核。
+
+---
+
+## 74. 第 10 条（episode 9）回放：方块跟手搬了 213 mm，但落在纸板外（2026-12-07）
+
+用户接着要第 10 条数据的回放视频。约定沿用"第一条=ep0"，**第 10 条=episode_index 9**
+（565 帧 / 18.87 s，`file-000.parquet` 行 5525..6089，夹爪第 339 帧闭合）→ `/tmp/ep9.npz`。
+
+### 一、方块位置这次用该集自己的（§48 的做法，不再问）
+
+- 离线 FK 现成：`/tmp/fitdata.npz`（`/tmp/dump.py` 的产物，每 3 集一行）有 ep9 闭合窗
+  最低点的 EE 位姿。jaw = ee + 0.1347·tool（`R1JawReport` 偏移）= **(0.6652, −0.2157, 0.8719)**。
+- 交叉验证：同法算 ep0 得 (0.6068, −0.1808, 0.8646)，与 §73 仿真实测
+  (0.602, −0.168, 0.874) 差 ≤13 mm → 估计可信到厘米级。
+- 跑法：`--npz /tmp/ep9.npz --block-xy 0.6652 -0.2157 --out logs/r1_replay_ep9`，
+  systemd 单元 `replay_ep9_video`，日志 `/tmp/replay_ep9.log`，EXIT=0。
+  四路 mp4 各 566 帧 / 18.87 s。
+
+### 二、结果（诚实版）
+
+- 最近夹爪-方块 **22.4 mm @f426**；方块**水平移动 213.4 mm**、峰值抬升仅 +15 mm
+  （f425–450 方块 z 0.890/0.892 且 y 跟手），f475 张开后落在 **(0.711, −0.007)**。
+- 纸板 x 范围 0.5575..0.6625 → **落点在纸板右缘外约 48 mm，不算 on card**。
+  真机这一集是翻到纸上的；仿真里是"夹住/拖住搬过去、掉在板边"。
+- 归因候选（未分离）：ep9 刀轴 (0.782,0.055,−0.621) = 斜抓 39°，§58 的指垫几何问题；
+  方块位置估计 ±1 cm；PD 稳态误差。不要把这跑当成"回放映射错了"的证据——
+  方块确实跟手走了 213 mm，映射是对的。
+
+### 三、没做的
+
+- 没改代码（§73 的 `--block-xy` 直接复用）；没动 workspace/资产；没提交。
+- 没分离斜抓几何 vs 位置估计两个归因；要分离就把 ep9 方块再往夹爪闭合中心挪 1 cm 重跑对照。
+
+---
+
+## 75. 第 90 条（episode 89）回放：夹到方块边、推走 25 mm 后夹空（2026-12-07）
+
+第 90 条 = episode_index 89（828 帧 / 27.63 s，**file-002.parquet**，全局 index
+66501..67328；`dataset_from_index` 是全局索引不是文件内行号，按 `index` 列过滤）。
+夹爪第 405 帧闭合 → `/tmp/ep89.npz`。
+
+### 一、方块位置
+
+- fitdata 每 3 集一行，89 不在里面 → 复用 `/tmp/dump.py` 的 FK 函数（exec 其函数段，
+  不跑模块级）现算：闭合窗最低点 f406，ee (0.4121,−0.0732,0.9805)，
+  tool (0.657,0.089,−0.749)（斜抓 ~41°），jaw = **(0.5005, −0.0612, 0.8797)**。
+  z 与静置 0.877 差 3 mm，估计自洽。
+- 跑法：`--block-xy 0.5005 -0.0612 --out logs/r1_replay_ep89`，单元 `replay_ep89_video`，
+  日志 `/tmp/replay_ep89.log`，EXIT=0。四路 mp4 各 829 帧 / 27.63 s。
+
+### 二、结果
+
+- 最近夹爪-方块 **21.9 mm @f384**；方块只被**推走 25.5 mm**（0.5005→0.475），抬升 0；
+  f425 闭合时夹的是方块边/空气，之后搬运段方块留在原地。右腕帧可见白块在指垫尖端。
+- **新证据：仿真闭合点系统性偏离 FK 估计**。FK 说闭合中心 (0.5005,−0.0612)，
+  仿真实测闭合段夹爪 (0.486,−0.045)（114.1 偏移报数）→ 差 ~15–20 mm，方向不固定。
+  候选根因：PD 重力稳态误差（§49 提过"重力力矩/1000 就是稳态误差"）。
+  ep9 能跟手、ep89 夹空，差别可能就在这 1–2 cm 残差落在方块哪一侧。
+- 下一步若要让回放真的夹起：两-pass——先空跑一遍量仿真闭合中心，再把方块放那里重跑；
+  或给回放脚本加 PD 前馈补偿。**都没做，等用户定。**
+
+### 三、没做的
+
+- 没改代码；没动 workspace/资产；没提交。
+
+---
+
+## 76. 批量回放第 15–100 条（每 5 一条，18 集）+ ep14 重置瞬态根因（2026-12-07）
+
+用户要"收集 15,20,…,100 条"。沿用第 N 条 = ep N−1；批量回放+四路录像，
+npz 与方块位置清单留在 `/tmp/ep{e}.npz`、`/tmp/replay_batch.tsv`。
+ep89 复用 §75 结果不重跑；其余 17 集一个 systemd 单元顺序跑（`/tmp/replay_batch.sh`，
+单元 `replay_batch`），**17/17 EXIT=0**，约 17 分钟。汇总：
+`logs/r1_replay_batch_summary.tsv`（含 ep0/ep9 对照）。
+
+### 一、闭合窗规则的两次修正（重要，别再踩）
+
+1. 多集有 **2–3 个抓/放循环**（抓→翻/放→再抓→放）。方块**初始**位置对应**第一个**
+   开→闭窗；最后一个闭合窗的夹爪 z 可低于桌面（如 ep14 的 0.8435），那是后续翻动动作。
+2. ep99 **起始即闭合**（0..68 闭、69 开、199 闭…）：`argmax(g>0.5)` 会取到 0。
+   正确 g0 = 第一个 0→1 跳变（ep99=199）。
+3. 方块位置 = 该窗最低 z 帧的 FK jaw（ee+0.1347·tool），同 §74/§75。
+
+### 二、结果概览（全表见 tsv）
+
+- 20 集×4 路视频齐全。**没有一集做到持续抬升**（lift 最大 +3 mm）；
+  12 集方块被推/拖 40–228 mm（跟手或滑移），其余夹空。
+- 最好的一档：ep54 最近 18.1 mm、ep49 19.9 mm、ep59 20.0 mm、ep34 20.4 mm——
+  都仍是"擦边/推走"，不是夹起。§75 的 PD 稳态残差（1–2 cm）是共同候选根因。
+- **ep14 无效**：block start 就不是 spawn 点 (0.6763,−0.159) 而是 (0.4191,0.2509)。
+
+### 三、ep14 根因（两个只读探针坐实，/tmp/probe_ep14*.py）
+
+- 探针 1：机器人**恒持 START_POSE**、无任何指令，方块在 settle 第 20–30 步被弹走
+  （0.676,−0.159 → 0.533,0.245）。即 reset 瞬态而非回放映射问题。
+- 探针 2：瞬态期间最近链接是 **right_gripper2_link**，step 23 距方块中心 17.7 mm
+  后开始推。解释：sim.reset() 后位置驱动从 USD 默认姿态收敛到 START_POSE 约需 20+ 步，
+  右夹爪在这段扫掠里穿过 ep14 的 spawn 点；其余 16 集 spawn 不在扫掠路径上。
+- 旁证：ep14 录制第 0 帧右臂与 START_POSE 差到 0.27 rad（j10 0.273→0.000），
+  真机这一集根本不是从 START_POSE 起的——"全数据集同一起始姿态"的假设（§44）对 ep14 不成立。
+- **候选修复（未做，等点头）**：回放脚本在 `env.reset()` 之后把方块
+  `write_root_pose_to_sim` 传送到 spawn 点并清零速度，再进循环；或 reset 时先
+  `write_joint_state_to_sim(START_POSE)` 消瞬态（scene_r1_cube 已有先例）。
+  修完只需重跑 ep14。
+
+### 四、没做的
+
+- 没改仓库代码；没重跑 ep14；没提交。探针脚本只在 /tmp。
+
+---
+
+## 77. 抽取 ep54 原始数据集视频供对比 + 四路时间对齐验证（2026-12-09）
+
+用户要 `logs/r1_replay_ep54` 对应原始数据集视频（多集拼接在 chunk mp4 里）抽出来对比。
+meta（`data_square_white_action_from_state/meta/episodes/chunk-000/*.parquet`，ep54）：
+四路 `from/to_timestamp` 完全相同 = 117.36666666666665 → 132.06666666666663（14.7 s = 441 帧），
+file_index：top=3、breast=5、right=3、left=3。抽取（逐路同窗口，重编码 H.264 crf18）：
+`ffmpeg -ss 117.36666666666665 -i videos/observation.images.<cam>/chunk-000/file-00<fi>.mp4 -t 14.7 -c:v libx264 -crf 18 -pix_fmt yuv420p -an -y original_<cam>.mp4`
+→ `logs/r1_replay_ep54/original_{top,breast,right,left}.mp4`，**各 441 帧 / 14.70 s / 640×480**，
+与仿真四路（442 帧 / 14.733 s，尾多 1 帧）逐帧对应：original_right↔right_rgb、original_left↔left_rgb、
+original_breast↔breast_rgb。**top 是房间视角相机**（拍实验员/实验室），不是桌面俯视，仿真无对应路
+（仿真 overhead 是我们自己的固定相机）。
+
+**对齐验证（否证 MEMORY 的"左腕 −0.77 s"）**：闭合帧 213（t=7.1 s）original_right 白块在指垫间，
+与 action 闭合帧吻合；释放帧 327（t=10.9 s）为锐事件，左/右腕"持块→放块+开爪"的突变窗都落在
+(11.2, 11.97] s（`rel_{right,left}_{10.43,11.2,11.97}.png`、`rel_right_12.74.png`），
+若两路差 0.77 s 必错开一个窗 ⇒ **本数据集四路互相对齐且与 action 时间线对齐**。
+源数据集 `data_square_white` 的 ep54 meta 四路 timestamp 也相同 ⇒ −0.77 s 是早期探索旧注，
+在本数据集不成立（MEMORY.md L91-92 待修正）。对比图：`cmp_close_f213_orig_vs_sim.png`
+（左=原始右腕、右=仿真右腕，闭合帧）。
+
+**没做的**：没改 MEMORY.md（只在本节记否证证据）；没抽其他集的原始视频（用户只点 ep54）。
+
+---
+
+## 78. ep34/39/44/49 原始视频导出 + 每集"原始|仿真"四视角对照视频（2026-12-09）
+
+用户要这四条也导出原始数据集视频，并把各视角与仿真视角拼成一个视频。
+**meta 时间窗逐路不同**（各相机拼接文件累计偏移不同）：如 ep34 right/breast from=55.4、
+left/top from=468.0667；ep39 right=207.0667、left=92.6、top=123.6；ep49 四路均 0.0。
+窗口时长与帧数吻合（842/878/846/1043）。清单 `/tmp/orig_extract_batch.tsv`，
+抽取脚本 `/tmp/orig_extract4.sh`（逐路用自己的 from/to，libx264 crf18）→
+`logs/r1_replay_ep{34,39,44,49}/original_{right,left,breast,top}.mp4`，**16/16 帧数吻合**。
+**坑**：while-read 循环里的 ffmpeg 会吃 stdin 把 tsv 后续行读 garbled（首跑 ep39/49 错乱）→
+加 `-nostdin` 修复（ep34/44 首跑碰巧正确，重跑覆盖）。
+
+拼接 `/tmp/combine4.sh`：8 输入（4 原始+4 仿真），drawtext 黄字黑底标签，
+每行 hstack=shortest=1（**裁掉仿真尾部多出的 1 帧**），4 行 vstack →
+`logs/r1_replay_ep{e}/compare_orig_vs_sim.mp4`，**1280×1920@30fps**，
+帧数 842/878/846/1043，4/4 EXIT=0。行序：right / left / breast / top；
+**top 行左=原始房间视角、右=仿真固定俯视，非同 viewpoint**（§77）。
+仿真 left/breast 相机外参未标定（MEMORY L89-90：左腕偏轴 58°、胸俯角差 13°），
+画面朝向与原始差异大属已知问题，不是拼接错位。验证帧 ep39 闭合帧 262：
+`chk_cmp_f262.png` / `_row0.png`，原始与仿真白块都在纸板角、时序对齐。
+
+**没做的**：ep54 没拼对照视频（用户只点这四条；要的话把 54 加进 combine4.sh 循环即可）；
+没动相机外参。
+
+---
+
+## 79. 左腕正立 + 36.3 mm 开口抓取成功（2026-12-10）
+
+### 一、左腕倒置
+
+- 左腕相机挂在 `l_gripper_base_link`；旧 quat 是 look-at 再绕光轴滚 180°。
+  当前左臂起始位姿下这个滚转把画面翻倒，不是手腕姿态问题。
+- 去掉滚转，改用 look-at quat `(0.502897, 0.159402, 0.415689, 0.740870)`；
+  新左腕画面正立（桌面在下方，右臂在上方）。
+
+### 二、36.3 mm 开口的抓取
+
+当前代码为 URDF 0.02 行程 + 17.5 mm 指尖碰撞盒（开口 36.3 mm）。之前失败的原因：
+- 从 60 mm 悬停一口气下降，IK 末段横向摆动 ~5.8 mm，把方块推出 36.3 mm 的夹爪；
+- 指尖面在“穿过指垫”方向只有 21.6 mm，20 mm 方块只剩 0.8 mm 余量，
+  夹爪偏航几度就会卡到方块角，闭合时把方块沿 y 推走 17 mm。
+
+修复（`run_scripted_pick_place`）：
+1. 在方块上方 **25 mm** 设预抓取位，先在预抓取高度迭代对中（3 次）；
+2. 最后一段只走 25 mm，减少 IK 摆动；
+3. 抓取姿态偏航强制为 **0**（`_quat_down_from(quat0, yaw=0.0)`），
+   让指尖面与无偏航方块平行；
+4. 闭合斜坡从 60 步放慢到 120 步。
+
+### 三、结果
+
+```text
+descend [0.5868 -0.1120 1.0145]  err 5.5 mm
+closed  gap +17.2 mm  tight True  in_pads True
+lift    dz +71.3 mm
+RESULT: success True  (grasped True; on card True)
+```
+
+四路视频（左腕已正立，12 fps，640×480）：
+
+`logs/r1_pick_place/fourview/20261210_133518_yaw0/`
+`left_rgb.mp4`、`right_rgb.mp4`、`breast_rgb.mp4`、`overhead_rgb.mp4`
+
+测试：`test_r1_env + test_r1_robot + test_r1_asset` 39 passed；ruff 全绿。
+仍未提交代码。

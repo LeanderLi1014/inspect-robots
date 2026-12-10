@@ -63,6 +63,18 @@ parser.add_argument(
 parser.add_argument(
     "--wrist-steps", type=int, default=8, help="segments used to turn the wrist upright"
 )
+parser.add_argument(
+    "--grasp-dz",
+    type=float,
+    default=0.0,
+    help="vertical offset added to the grasp pose, metres (positive raises the pads)",
+)
+parser.add_argument(
+    "--block-y",
+    type=float,
+    default=-0.110,
+    help="block centre y, metres; kept for reach probes",
+)
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 args.headless = True
@@ -84,6 +96,12 @@ from isaaclab.sim import SimulationCfg, SimulationContext  # noqa: E402
 from isaaclab.utils.math import quat_apply, quat_apply_inverse  # noqa: E402
 
 from inspect_robots_isaacsim.robots import r1  # noqa: E402
+from inspect_robots_isaacsim.robots.r1_env import (  # noqa: E402
+    PAD_MAX,
+    PAD_MIN,
+    block_corners_in_grasp_box,
+    grasp_is_tight,
+)
 from inspect_robots_isaacsim.robots.workspace import (  # noqa: E402
     Workspace,
     spawn_block,
@@ -104,7 +122,10 @@ MAX_JOINT_STEP = 0.08
 #: enough that they barely reach the block at all, and the jaws close to a
 #: 41 mm gap without touching it (runs 22, 28), against 17 mm at 8 mm. So 8 mm
 #: stands, and the clearance is not where the grasp is being lost.
-PAD_FLOOR_CLEARANCE = 0.008
+#: 4 mm, not the original 8 mm. The pads are 25 mm long and the block is 20 mm;
+#: an 8 mm table clearance left only ~12 mm of pad beside the block and the jaws
+#: stopped at a 30 mm gap instead of gripping it. 4 mm gives ~16 mm of contact.
+PAD_FLOOR_CLEARANCE = 0.004
 #: Card thickness, from :mod:`..workspace` (the card is 3 mm cardboard).
 CARD_THICKNESS = 0.003
 
@@ -227,17 +248,15 @@ class Driver:
 #: grasp clear of the block again - which is exactly what it just stopped
 #: doing. Not from the USD mesh extent either: that also encloses the finger's
 #: mounting block and comes out 237 mm long instead of 66.
-PAD_MIN = np.array([-0.0185, -0.015, 0.03268662])
-PAD_MAX = np.array([0.0245, 0.015, 0.05768662])
-
-
 def _pad_local_corners(link: str) -> np.ndarray:
     """Eight corners of a pad's collision box, in the finger link's own frame.
 
-    Both fingers are the same part installed mirrored in x, so
-    ``r_left_finger_link`` spans -18.5..+24.5 mm and ``r_right_finger_link``
-    -24.5..+18.5 mm. Getting that sign wrong shifts a corner by 6 mm, which
-    only shows up as a z error once the tool is pitched.
+    ``PAD_MIN``/``PAD_MAX`` come from :mod:`..r1_env` so the script and the
+    scorer cannot drift apart. Both fingers are the same part installed
+    mirrored in x, so ``r_left_finger_link`` spans -16.985..+0.5 mm and
+    ``r_right_finger_link`` -0.5..+16.985 mm. Getting that sign wrong shifts a
+    corner by 16.5 mm, which only shows up as a z error once the tool is
+    pitched.
     """
     sign = -1.0 if "right" in link else 1.0
     xs = tuple(sorted((sign * PAD_MIN[0], sign * PAD_MAX[0])))
@@ -369,7 +388,7 @@ def _set_usd_pose(prim_path: str, p, q_xyzw) -> None:
 
 def main() -> None:
     """Run one scripted pick-and-place and print what happened at each phase."""
-    ws = Workspace()
+    ws = Workspace(block_xy=(0.587, args.block_y))
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
 
@@ -394,6 +413,28 @@ def main() -> None:
     def block_pos() -> np.ndarray:
         block.update(DT)
         return block.data.root_pos_w[0].detach().cpu().numpy()
+
+    def block_corners_world() -> torch.Tensor:
+        """The block's eight corners in world coordinates."""
+        block.update(DT)
+        half = args.edge / 2.0
+        local = torch.tensor(
+            [
+                [sx * half, sy * half, sz * half]
+                for sx in (-1.0, 1.0)
+                for sy in (-1.0, 1.0)
+                for sz in (-1.0, 1.0)
+            ],
+            device=DEVICE,
+            dtype=torch.float32,
+        )
+        pos = block.data.root_pos_w[0]
+        quat = block.data.root_quat_w[0]
+        return pos + quat_apply(quat.unsqueeze(0).expand(8, 4), local)
+
+    def in_pads() -> bool:
+        """The operator's visual check: the block is between both pads."""
+        return block_corners_in_grasp_box(block_corners_world(), robot)
 
     card_top = ws.table_top_z + CARD_THICKNESS
     card_c = np.array([ws.paper_xy[0], ws.paper_xy[1], card_top + args.edge / 2])
@@ -468,6 +509,7 @@ def main() -> None:
     floor = pad_floor(base_des, q_grasp)
     if floor < ws.table_top_z + PAD_FLOOR_CLEARANCE:
         base_des[2] += ws.table_top_z + PAD_FLOOR_CLEARANCE - floor
+    base_des[2] += args.grasp_dz
     # Where the approach comes in from. ``--approach-tilt`` is the angle off
     # vertical on the -x side, so 0 is straight down and 51.7 is along the tool
     # axis. Along the tool axis the descent is also a sideways sweep of 1.27 mm
@@ -518,6 +560,28 @@ def main() -> None:
         )
     else:
         print(f"\nhover   {hovered}  err {err * 1000:.1f} mm")
+
+    # Centre the jaws on the block while still at hover height. The IK settles
+    # ~13 mm short; correcting after the descent pushes the block sideways and
+    # the close then ends one-sided. At hover the pads are clear of the block.
+    # One correction undershoots (the IK error changes with the target), so
+    # iterate until the residual is below 1.5 mm.
+    for _ in range(3):
+        ee_h = drv.ee_pose()[0]
+        jaw_h = ee_h + rot_g @ offset
+        err_h = block_pos()[:2] - jaw_h[:2].detach().cpu().numpy()
+        if float(np.linalg.norm(err_h)) <= 0.0015:
+            break
+        hover[0] += float(err_h[0])
+        hover[1] += float(err_h[1])
+        base_des[0] += float(err_h[0])
+        base_des[1] += float(err_h[1])
+        err = drv.goto(hover, q_grasp, 90)
+        print(
+            f"centre  hover ({err_h[0] * 1000:+.1f}, {err_h[1] * 1000:+.1f}) mm"
+            f"  err {err * 1000:.1f} mm"
+        )
+
     views.shot("01-hover")
     err = drv.goto(base_des, q_grasp, 300)
     ee_now = drv.ee_pose()[0]
@@ -526,6 +590,37 @@ def main() -> None:
         f"descend {np.round(ee_now.detach().cpu().numpy(), 4)}  err {err * 1000:.1f} mm"
         f"  jaw {np.round(jaw.detach().cpu().numpy(), 4)}  block {np.round(block_pos(), 4)}"
     )
+    names = list(robot.data.joint_names)
+    ids = [names.index(j) for j in r1.RIGHT_ARM_JOINTS]
+    pos_j = robot.data.joint_pos[0, ids].detach().cpu().numpy()
+    lim = robot.data.joint_pos_limits[0].detach().cpu().numpy()
+    if lim.ndim == 1:
+        lim = lim.reshape(-1, 2)
+    margins = [
+        min(float(pos_j[i] - lim[ids[i], 0]), float(lim[ids[i], 1] - pos_j[i])) for i in range(7)
+    ]
+    print(f"  joint margins {np.round(np.array(margins) * 1000, 1)} mrad")
+
+    # The IK settles a few millimetres short at grasp height even though the
+    # hover pose converged. Correct it by lifting clear, shifting the target
+    # and descending again; shifting while low would push the block.
+    for _ in range(2):
+        err_d = block_pos()[:2] - jaw[:2].detach().cpu().numpy()
+        if float(np.linalg.norm(err_d)) <= 0.002:
+            break
+        drv.goto(hover, q_grasp, 180)
+        hover[0] += float(err_d[0])
+        hover[1] += float(err_d[1])
+        base_des[0] += float(err_d[0])
+        base_des[1] += float(err_d[1])
+        err = drv.goto(base_des, q_grasp, 300)
+        ee_now = drv.ee_pose()[0]
+        jaw = ee_now + rot_g @ offset
+        print(
+            f"centre  grasp ({err_d[0] * 1000:+.1f}, {err_d[1] * 1000:+.1f}) mm"
+            f"  err {err * 1000:.1f} mm"
+            f"  jaw {np.round(jaw.detach().cpu().numpy(), 4)}"
+        )
     if args.trace:
         # The block's corners in each finger's own frame. An AABB in world
         # inflates under rotation (a 30 mm pad reads 48 mm wide once the tool
@@ -572,9 +667,12 @@ def main() -> None:
         float(robot.data.joint_pos[0, drv.names.index(r1.LEFT_FINGER)]),
         float(robot.data.joint_pos[0, drv.names.index(r1.RIGHT_FINGER)]),
     )
+    tight = grasp_is_tight(left, right, args.edge)
+    in_pads = in_pads()
     print(
         f"closed  fingers {left:+.4f}/{right:+.4f}"
         f"  gap {r1.pad_gap(r1.fingers_to_closure(left, right)) * 1000:+.1f} mm"
+        f"  tight {tight}  in_pads {in_pads}"
         f"  block {np.round(block_pos(), 4)}"
     )
 
@@ -647,7 +745,12 @@ def main() -> None:
     )
     print(f"card centre {np.round(card_c, 4)}  half extents {np.round(half, 3)}")
     print(f"offset from card centre {(final[:2] - np.array(ws.paper_xy)) * 1000} mm")
-    print(f"RESULT: on card {inside and on_card}  (inside footprint {inside}, height ok {on_card})")
+    grasped = bool(tight and in_pads and dz >= 30.0)
+    success = bool(grasped and inside and on_card)
+    print(
+        f"RESULT: success {success}  (grasped {grasped}: tight {tight}, in_pads {in_pads},"
+        f" lift {dz:.1f} mm; on card {inside and on_card})"
+    )
     print("\ndone", flush=True)
     sim.clear_instance()
 
@@ -655,5 +758,13 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
+    except BaseException:
+        # ``simulation_app.close()`` exits the process, so an exception in
+        # ``main`` would otherwise be swallowed and the run would look like a
+        # silent success.
+        import traceback
+
+        traceback.print_exc()
+        raise
     finally:
         simulation_app.close()

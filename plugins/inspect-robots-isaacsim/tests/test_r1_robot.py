@@ -64,16 +64,34 @@ def test_closure_is_clamped_not_extrapolated() -> None:
 
 
 def test_the_pad_gap_matches_what_was_measured() -> None:
-    """These are numbers from ``probe_r1.py``, not from the linear model.
+    """The 17.5 mm fingertip section, not the whole 43 mm pad.
 
-    The fit is the whole reason the jaw had to be widened: it is what showed the
-    vendor's 40 mm stroke closing at -11.7 mm instead of opening. If someone
-    edits FINGER_TRAVEL the curve moves with it and this goes red.
+    The pads used to be 43 mm boxes, which ate 51.7 mm of the stroke and left
+    35 mm of opening; the real fingertip is 17.5 mm wide, so the vendor's own
+    20 mm travel now opens the jaw to 36.3 mm. If someone edits FINGER_TRAVEL
+    or PAD_OVERLAP the curve moves with it and this goes red.
     """
-    measured = {0.0: 0.0483, 0.25: 0.02335, 0.5: -0.00162, 0.75: -0.0266}
+    measured = {0.0: 0.0363, 0.25: 0.0263, 0.5: 0.0163, 0.75: 0.0063}
     for closure, gap in measured.items():
-        assert r1.pad_gap(closure) == pytest.approx(gap, abs=1e-3)
+        assert r1.pad_gap(closure) == pytest.approx(gap, abs=1e-4)
     assert r1.pad_gap(r1.CLOSURE_OPEN) > 0.020, "the 20 mm block has to fit between the pads"
+
+
+def test_the_jaw_reproduces_the_bench_test_of_the_real_gripper() -> None:
+    """30 mm cube in, 40 mm cube out: the operator's own test of the jaw.
+
+    This is the cheapest sim2real check there is, and the one that catches a
+    jaw that has drifted wider than the hardware. It is exactly what the fat
+    collision box broke: with 43 mm pads the 35 mm opening came from
+    ``PAD_OVERLAP`` rather than from the pads, so narrowing the box without
+    re-deriving the travel opened the jaw to 83 mm and the simulation started
+    out-grasping the real robot (handoff.md section 68).
+    """
+    opening = r1.pad_gap(r1.CLOSURE_OPEN)
+    assert 0.030 < opening < 0.040, (
+        f"opening {opening * 1000:.1f} mm: the real jaw takes a 30 mm cube and "
+        "refuses a 40 mm one, so the simulation has to sit in the same band"
+    )
 
 
 def test_the_camera_mounts_are_the_three_streams() -> None:
@@ -172,7 +190,10 @@ def test_the_card_is_the_size_the_recordings_show() -> None:
     dx = abs(ws.block_xy[0] - ws.paper_xy[0]) - ws.paper_size[0] / 2
     dy = abs(ws.block_xy[1] - ws.paper_xy[1]) - ws.paper_size[1] / 2
     gap = float(np.hypot(max(dx, 0.0), max(dy, 0.0)))
-    assert gap > 0.05, f"the card's edge is only {gap * 1000:.0f} mm from the block"
+    # The recorded chest view leaves ~0.12 m centre-to-centre, i.e. ~35 mm of
+    # bare table between the card edge and the 20 mm block. The old -0.184
+    # block y was 0.195 m away and contradicted the video.
+    assert gap > 0.03, f"the card's edge is only {gap * 1000:.0f} mm from the block"
 
 
 def test_the_table_is_where_the_recorded_joints_put_it() -> None:

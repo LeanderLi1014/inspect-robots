@@ -6,6 +6,6 @@ groups, gripper mappings, camera calibrations) stay unit-testable.
 
 from __future__ import annotations
 
-from . import r1
+from . import r1, r1_env
 
-__all__ = ["r1"]
+__all__ = ["r1", "r1_env"]

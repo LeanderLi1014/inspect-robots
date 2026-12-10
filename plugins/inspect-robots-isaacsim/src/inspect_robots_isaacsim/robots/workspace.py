@@ -49,8 +49,11 @@ class Workspace:
     #: A6, long side across the robot: 100 px wide by 57 px deep in the chest view.
     paper_size: tuple[float, float] = (0.105, 0.148)
     paper_xy: tuple[float, float] = (0.610, 0.010)
-    #: The block is not on the card - it starts ~0.12 m to the robot's right of it.
-    block_xy: tuple[float, float] = (0.587, -0.184)
+    #: The block is not on the card - it starts ~0.12 m to the robot's right of
+    #: it (the recorded chest view leaves a ~0.11 m gap). The earlier -0.184
+    #: put it 0.195 m away, which contradicted both the video and the model's
+    #: own visual estimate; the jaw's recorded grasp y is not the block centre.
+    block_xy: tuple[float, float] = (0.587, -0.110)
 
     def block_rest_z(self, edge: float = BLOCK_EDGE) -> float:
         """Centre height of a block resting on the cardboard-less table top."""

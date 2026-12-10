@@ -108,9 +108,12 @@ START_POSE: dict[str, float] = {
 # --------------------------------------------------------------------------- #
 
 #: Travel of one finger from closed to fully open, in metres. The vendor asset
-#: shipped 0.02, at which the pads still overlapped by 11.7 mm when open; the
-#: patch documented in the asset's PROVENANCE.md doubles-and-a-bit it.
-FINGER_TRAVEL = 0.05
+#: shipped 0.02; the collision pads were then the whole 43 mm pad, so a 40 mm
+#: stroke left them overlapping by 11.7 mm and the jaw could not open at all.
+#: The fingertip box is now the measured 17.5 mm section, thin enough that the
+#: vendor's own 20 mm travel gives a 36.3 mm opening - inside the 30-40 mm the
+#: real gripper shows on the bench (a 30 mm cube goes in, a 40 mm one does not).
+FINGER_TRAVEL = 0.020
 
 #: Commanded closure where the pads are apart by ``2 * FINGER_TRAVEL`` (open).
 CLOSURE_OPEN = 0.0
@@ -136,20 +139,22 @@ def fingers_to_closure(left: float, right: float) -> float:
     return float(np.clip(1.0 - span / FINGER_TRAVEL, CLOSURE_OPEN, CLOSURE_CLOSED))
 
 
-#: What the pads' own bodies eat out of the stroke, in metres. Measured, not
-#: derived: at zero stroke the two pad bodies overlap by 39.6 mm and the gap
-#: only becomes positive once the stroke passes ~51.7 mm, after which it grows
-#: 1:1 (``scripts/probe_r1.py`` sweeps the stroke and prints the curve).
-PAD_OVERLAP = 0.0517
+#: What the pads' own bodies eat out of the stroke, in metres. The old 43 mm
+#: box overlapped 51.7 mm at zero stroke; the measured 17.5 mm fingertip
+#: section leaves 1.0 mm geometrically, and the 2.7 mm by which the old probe
+#: read above its geometric 49.0 mm is assumed to carry over, giving 3.7 mm.
+#: Derived, not re-measured: sweep the stroke with ``scripts/probe_r1.py``
+#: before trusting the absolute opening (handoff.md section 68).
+PAD_OVERLAP = 0.0037
 
 
 def pad_gap(closure: float) -> float:
     """Distance between the two pad faces at a commanded closure, in metres.
 
-    Valid while the pads are apart, i.e. from about 0.75 closure down to open.
-    Below that the relation is no longer 1:1 - the closed stop is -39.6 mm, not
-    the 0 this returns at closure 1 - because the pad bodies are 45.6 mm deep
-    and slide past each other. Do not use this to command "just touching".
+    The fingertip boxes are thin (17.5 mm wide), so they only overlap by about
+    3.7 mm at zero stroke and the relation stays 1:1 all the way to closure 1,
+    where it returns -3.7 mm. That negative value is the two pad bodies passing
+    each other, not an error.
     """
     stroke = 2.0 * FINGER_TRAVEL * (1.0 - float(np.clip(closure, 0.0, 1.0)))
     return stroke - PAD_OVERLAP
@@ -203,21 +208,26 @@ CAMERA_MOUNTS: dict[
     str, tuple[str, tuple[float, float, float], tuple[float, float, float, float]]
 ] = {
     "left_rgb": (
-        # Not a fit to the recordings: the demos' left view has two blade-like pads
-        # filling the lower third and no white body at all, and this gripper's palm
-        # (z 0..89.5 mm) sits directly behind the pads (z 81..147 mm), so no mount on
-        # this mesh reproduces it.  This is the best cell *outside* the palm: it sees
-        # the cardboard, the block and the table, at the cost of the frame being
-        # roughly upside-down relative to the demos.  Left arm never moves in the
-        # dataset, so a fixed mount is sound here.  See handoff.md section 56.
+        # Re-aimed from the dataset left view: the old mount put the camera 100 mm
+        # down the tool axis (15 mm under the table), so it saw the arm and the
+        # table underside, never the card or block. The camera now sits 120 mm
+        # above the left gripper and looks at the card/block midpoint.
         "l_gripper_base_link",
-        (-0.010000, -0.038000, 0.100000),
-        (0.179941, 0.398581, 0.819651, 0.370036),
+        (0.040650, -0.005178, -0.112786),
+        # Plain look-at orientation. The previous 180-degree roll about the
+        # optical axis made the recorded left view upside-down for the current
+        # start pose, so the unrolled quat is used instead.
+        (0.502897, 0.159402, 0.415689, 0.740870),
     ),
     "right_rgb": (
+        # Re-aimed at the card/block midpoint from the recorded mount position;
+        # the old fit left the block above the pads in the wrist view.
         "r_gripper_base_link",
-        (-0.053003, -0.072353, 0.098280),
-        (-0.518408, 0.126153, -0.227682, 0.814555),
+        # Third-person wrist view: 130 mm above the right gripper, outside the
+        # palm/forearm, aimed at the block and rolled upright. This is not the
+        # exact recording mount, but it keeps the block and both pads in frame.
+        (0.117905, -0.121369, 0.103286),
+        (-0.581320, 0.078487, 0.590132, 0.554662),
     ),
     "breast_rgb": (
         "waist_tilt_link",
@@ -306,15 +316,24 @@ def camera_pose(name: str) -> tuple[tuple[float, float, float], tuple[float, flo
     return tuple(float(v) for v in pos), tuple(float(v) for v in rot)
 
 
-def camera_spawn_cfg(prim_path: str, update_period: float = 0.0) -> Any:
-    """A 640x480 RGB camera with the shared D405 intrinsics.
+def camera_spawn_cfg(
+    prim_path: str,
+    update_period: float = 0.0,
+    data_types: tuple[str, ...] = ("rgb",),
+    *,
+    focal_length: float = CAMERA_FOCAL_LENGTH,
+    horizontal_aperture: float = CAMERA_HORIZONTAL_APERTURE,
+) -> Any:
+    """A 640x480 camera with the shared D405 intrinsics.
 
     Scripts should build their cameras through this rather than repeating the
     focal length: three copies of ``2.02 / 3.84`` in three scripts is how a
     scene ends up rendering at a different scale than the one it was fitted at.
     ``update_period=0`` means the renderer only refreshes on an explicit
     ``Camera.update``, which is what a script that moves the camera by hand
-    wants; a live scene passes ``1 / 30``.
+    wants; a live scene passes ``1 / 30``. ``data_types`` defaults to RGB; a
+    perception run adds ``"distance_to_image_plane"`` to the same sensor rather
+    than spawning a second camera at the same pose.
     """
     import isaaclab.sim as sim_utils
     from isaaclab.sensors import CameraCfg
@@ -324,13 +343,13 @@ def camera_spawn_cfg(prim_path: str, update_period: float = 0.0) -> Any:
         update_period=update_period,
         height=CAMERA_HEIGHT,
         width=CAMERA_WIDTH,
-        data_types=["rgb"],
+        data_types=list(data_types),
         offset=CameraCfg.OffsetCfg(
             pos=(0.0, 0.0, 0.0), rot=(0.0, 0.0, 0.0, 1.0), convention="opengl"
         ),
         spawn=sim_utils.PinholeCameraCfg(
-            focal_length=CAMERA_FOCAL_LENGTH,
-            horizontal_aperture=CAMERA_HORIZONTAL_APERTURE,
+            focal_length=focal_length,
+            horizontal_aperture=horizontal_aperture,
             clipping_range=CAMERA_CLIPPING_RANGE,
         ),
     )
@@ -379,8 +398,13 @@ def articulation_cfg(prim_path: str = "{ENV_REGEX_NS}/R1", usd_path: Path | None
                 joint_names_expr=RIGHT_ARM_JOINTS,
                 effort_limit_sim=150.0,
                 velocity_limit_sim=10.0,
-                stiffness=1000.0,
-                damping=50.0,
+                # 1000/50 sagged 10-30 mm under gravity, which made an LLM
+                # grasp land 10-20 mm off the block from one run to the next.
+                # 2500/100 halves the steady-state error while staying well
+                # inside the 150 Nm effort limit; the scripted baseline is
+                # re-measured after this change.
+                stiffness=2500.0,
+                damping=100.0,
             ),
             "left_arm": ImplicitActuatorCfg(
                 joint_names_expr=LEFT_ARM_JOINTS,

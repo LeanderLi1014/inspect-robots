@@ -276,7 +276,7 @@ TASKS: dict[str, TaskSpec] = {
         # (_EEF_MAX_STEP 0.05 -> 0.0125 rad/step): a roll that used to be sized at 5
         # steps per 0.25 rad now gets 20, and run17's ~1.9 rad of total yaw travel
         # (pour out, pour back, right the cup) costs ~110 steps more than it did.
-        max_steps=1700,
+        max_steps=1500,
         episode_len_s=90.0,
         lift_z=0.10,
         object_z_max=0.15,

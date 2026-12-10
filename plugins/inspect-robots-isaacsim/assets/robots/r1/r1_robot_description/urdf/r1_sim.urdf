@@ -468,9 +468,10 @@
   <joint name="l_left_finger_joint" type="fixed">
     <!-- Vendor had xyz="0 0 0.0895", the same origin as l_right_finger_joint, so
          both left fingers stacked on one spot and the jaw could never open.
-         Pinned at the right jaw's fully-open stop instead (-0.05); keep in step
-         with base.usda's l_left_finger_link translate. -->
-    <origin rpy="0 0 0" xyz="-0.05 0 0.0895" />
+         Pinned where the right jaw sits when fully open (-0.02, i.e.
+         -FINGER_TRAVEL) so both jaws show the same 39 mm gap; keep in step with
+         base.usda's l_left_finger_link translate and physics.usda's anchor. -->
+    <origin rpy="0 0 0" xyz="-0.02 0 0.0895" />
     <parent link="l_gripper_base_link" />
     <child link="l_left_finger_link" />
     <axis xyz="1 0 0" />
@@ -499,8 +500,8 @@
     </collision>
   </link>
   <joint name="l_right_finger_joint" type="fixed">
-    <!-- Mirror of l_left_finger_joint: pinned at the right jaw's +0.05 open stop. -->
-    <origin rpy="0 0 0" xyz="0.05 0 0.0895" />
+    <!-- Mirror of l_left_finger_joint: pinned at the right jaw's +0.02 open pose. -->
+    <origin rpy="0 0 0" xyz="0.02 0 0.0895" />
     <parent link="l_gripper_base_link" />
     <child link="l_right_finger_link" />
     <axis xyz="1 0 0" />

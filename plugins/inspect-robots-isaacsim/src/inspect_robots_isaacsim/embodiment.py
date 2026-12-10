@@ -428,6 +428,27 @@ class IsaacSimEmbodiment:
         preserved, so the angle the user left it at survives and only the
         distance and the centre change. ``viewport_view=None`` (default) keeps
         Isaac's framing untouched.
+    env_factory:
+        Optional callable that builds the environment instead of
+        ``gym.make(task_id, cfg=...)``. It runs after the Isaac app boots and is
+        called once; the object it returns must provide ``reset``, ``step``,
+        ``close`` and ``unwrapped.scene``. This is how a robot that cannot be
+        expressed as an Isaac Lab task (the r1: 16 joints, two arms, its own
+        link names) plugs in without teaching the shared adapter about it. When
+        ``None`` (default) the stock task_id path is taken and every existing
+        run is unchanged.
+    depth_streams:
+        Depth stream name -> ``(source sensor, near, far)``. A stream shares the
+        listed RGB sensor's camera (one ``CameraCfg``, two data types) and its
+        ``near``/``far`` window only scales the display copy; raw metres are
+        kept for RGB-D perception. Defaults to the stock ``base_depth`` entry.
+        Pass the robot's own stream names to expose metric depth for a task
+        whose cameras are not named ``base_*``.
+    eef_workspace_limits:
+        Per-dimension ``[x, y, z, yaw, pitch]`` bounds for ``eef_abs`` mode, in
+        metres/radians. Defaults to the Franka workspace, whose table is at
+        ``z = 0``. A rig whose table is at ``z = 0.867`` (the r1) must widen
+        the z range or ``move_to`` clamps every grasp target below the table.
     """
 
     def __init__(
@@ -468,6 +489,9 @@ class IsaacSimEmbodiment:
         servo_table_z: float = 0.0,
         servo_z_max: float | None = None,
         scene_hook: Callable[[Any], None] | None = None,
+        env_factory: Callable[[], Any] | None = None,
+        depth_streams: Mapping[str, tuple[str, float, float]] | None = None,
+        eef_workspace_limits: Sequence[tuple[float, float]] | None = None,
     ) -> None:
         if num_arm_joints < 1:
             raise ValueError("num_arm_joints must be >= 1")
@@ -567,6 +591,31 @@ class IsaacSimEmbodiment:
         # the short props on the table. ``None`` keeps the historic behaviour.
         self._servo_z_max = servo_z_max
         self._scene_hook = scene_hook
+        # Alternative environment builder (None = the stock gym task path). It
+        # is called once, after the app boots, and must return an object with
+        # reset/step/close/unwrapped.scene - the whole interface this adapter
+        # uses. Keeping the hook here instead of forking the adapter is what
+        # lets the r1 share the observation, video and scoring paths.
+        self._env_factory = env_factory
+        # Depth streams are per-embodiment: the stock Franka rig calls its
+        # stream base_depth, while the r1 cameras have their own names. Copy so
+        # callers can reuse a mapping without mutation leaking across runs.
+        self._depth_streams: dict[str, tuple[str, float, float]] = dict(
+            _DEPTH_STREAMS if depth_streams is None else depth_streams
+        )
+        # The stock bounds assume the Franka table is at z=0. A rig with a
+        # table at 0.867 m supplies its own, or every move_to clamps the target
+        # below the table (the first r1 LLM run did exactly that and dove the
+        # arm 13 cm before giving up).
+        limits = tuple(
+            _EEF_WORKSPACE_LIMITS if eef_workspace_limits is None else eef_workspace_limits
+        )
+        if len(limits) != len(_EEF_WORKSPACE_LIMITS):
+            raise ValueError(
+                f"eef_workspace_limits must have {len(_EEF_WORKSPACE_LIMITS)} "
+                f"(x, y, z, yaw, pitch) entries, got {len(limits)}"
+            )
+        self._eef_workspace_limits = limits
         # Extra sensing producers (grasp networks, VLA experts) registered via
         # :meth:`add_sensing_extension`; each contributes descriptive lines to
         # the object-mode readout without touching this module's perception.
@@ -584,12 +633,12 @@ class IsaacSimEmbodiment:
             # + binary gripper. The declared max_step caps set how many env steps
             # one move_to interpolation plays (about 4 steps per 15 cm of
             # travel, ~50 for a full gripper sweep), keeping the budget comfortable.
-            action_dim = len(_EEF_WORKSPACE_LIMITS) + 1
+            action_dim = len(self._eef_workspace_limits) + 1
             action_low = np.asarray(
-                [lo for lo, _ in _EEF_WORKSPACE_LIMITS] + [0.0], dtype=np.float32
+                [lo for lo, _ in self._eef_workspace_limits] + [0.0], dtype=np.float32
             )
             action_high = np.asarray(
-                [hi for _, hi in _EEF_WORKSPACE_LIMITS] + [1.0], dtype=np.float32
+                [hi for _, hi in self._eef_workspace_limits] + [1.0], dtype=np.float32
             )
             dim_labels = ("x", "y", "z", "yaw", "pitch", "gripper")
             semantics = ActionSemantics(
@@ -629,7 +678,7 @@ class IsaacSimEmbodiment:
         if camera_specs:
             capabilities.add(RGB)
         camera_names = {camera.name for camera in camera_specs}
-        if camera_names.intersection(_DEPTH_STREAMS):
+        if camera_names.intersection(self._depth_streams):
             capabilities.update((METRIC_DEPTH, CAMERA_CALIBRATION))
         if self._action_mode == "eef_abs":
             capabilities.update((EEF_POSE_FEEDBACK, CARTESIAN_CONTROL))
@@ -715,6 +764,13 @@ class IsaacSimEmbodiment:
         if self._env is not None:
             return self._env
         self._ensure_app()
+        # A robot that cannot be expressed as an Isaac Lab task supplies its own
+        # environment. The factory runs here, after the app exists and before
+        # any task-id resolution, so the stock registry is never consulted.
+        if self._env_factory is not None:
+            self._env = self._env_factory()
+            self._begin_recording()
+            return self._env
         try:
             # Importing the tasks registers the gym ids; must happen AFTER the app boots.
             import gymnasium as gym
@@ -742,7 +798,11 @@ class IsaacSimEmbodiment:
         if self._action_mode == "eef_abs":
             self._configure_eef_action(env_cfg)
         self._env = gym.make(self.task_id, cfg=env_cfg, render_mode="rgb_array")
+        self._begin_recording()
+        return self._env
 
+    def _begin_recording(self) -> None:
+        """Allocate the frame buffers both recording modes write into."""
         if self._record_video:
             # Approx frames-per-second the env renders: each env.step renders
             # one viewport frame, so control_hz steps/sec == control_hz rendered
@@ -758,7 +818,6 @@ class IsaacSimEmbodiment:
             self._cam_frames_dir = Path(tempfile.mkdtemp(prefix="isaac_camera_frames_"))
             self._cam_frame_index = 0
             self._cam_capture_count = 0
-        return self._env
 
     def _localize_ground_plane(self, env_cfg: Any) -> None:
         """Point the ground plane at the bundled grid USD for offline startup.
@@ -878,7 +937,7 @@ class IsaacSimEmbodiment:
         resolutions: dict[str, tuple[int, int]] = {}
         for cam in cams:
             resolutions[cam.name] = (cam.height, cam.width)
-            depth = _DEPTH_STREAMS.get(cam.name)
+            depth = self._depth_streams.get(cam.name)
             source, data_type = (depth[0], _DEPTH_DATA_TYPE) if depth else (cam.name, "rgb")
             resolutions.setdefault(source, (cam.height, cam.width))
             types = sensors.setdefault(source, [])
@@ -919,7 +978,7 @@ class IsaacSimEmbodiment:
         # stream so _to_observation reads it without an image_keys remap.
         group = getattr(env_cfg.observations, self.obs_group)
         for cam in cams:
-            depth = _DEPTH_STREAMS.get(cam.name)
+            depth = self._depth_streams.get(cam.name)
             source, data_type = (depth[0], _DEPTH_DATA_TYPE) if depth else (cam.name, "rgb")
             setattr(
                 group,
@@ -1070,7 +1129,7 @@ class IsaacSimEmbodiment:
             key = self.image_keys.get(cam.name, cam.name)
             if key not in group:
                 continue
-            depth = _DEPTH_STREAMS.get(cam.name)
+            depth = self._depth_streams.get(cam.name)
             frame = (
                 _to_depth_image(group[key], depth[1], depth[2])
                 if depth is not None
@@ -1279,7 +1338,7 @@ class IsaacSimEmbodiment:
         for cam in self.info.observation_space.cameras:
             key = self.image_keys.get(cam.name, cam.name)
             if isinstance(group, Mapping) and key in group:
-                depth = _DEPTH_STREAMS.get(cam.name)
+                depth = self._depth_streams.get(cam.name)
                 if depth is not None:
                     # Keep the raw metres for RGB-D perception, then normalise for
                     # display: _to_image clips floats to [0, 1], which would turn
@@ -1335,7 +1394,7 @@ class IsaacSimEmbodiment:
 
             # A declared depth stream is a second output of its RGB sensor, not a
             # scene entity of its own, and the servo tool asks by stream name.
-            source = _DEPTH_STREAMS.get(sensor_name, (sensor_name,))[0]
+            source = self._depth_streams.get(sensor_name, (sensor_name,))[0]
             camera = env.unwrapped.scene[source]
             data = camera.data
             rig = _CAMERA_RIG.get(source, _DEFAULT_RIG)
@@ -1376,7 +1435,7 @@ class IsaacSimEmbodiment:
         the sensor is not up yet (or the pair is incomplete) this returns nothing
         and retries on the next observation.
         """
-        for name, (source, _near, _far) in _DEPTH_STREAMS.items():
+        for name, (source, _near, _far) in self._depth_streams.items():
             depth = self._last_depth.get(name)
             rgb = images.get(source)
             if depth is None or rgb is None:
@@ -1516,7 +1575,7 @@ class IsaacSimEmbodiment:
         from inspect_robots_grasping import build_grasp_tools
 
         declared = {camera.name for camera in self.info.observation_space.cameras}
-        for name, (source, _near, _far) in _DEPTH_STREAMS.items():
+        for name, (source, _near, _far) in self._depth_streams.items():
             if name not in declared or source not in declared:
                 continue
             spec = next(c for c in self.info.observation_space.cameras if c.name == source)
