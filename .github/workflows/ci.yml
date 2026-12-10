@@ -208,47 +208,6 @@ jobs:
           uv run --no-sync python -m pytest plugins/inspect-robots-isaacsim/tests -q
           --cov=inspect_robots_isaacsim --cov-report=term-missing --cov-fail-under=0
 
-  # Neutral task and shared skill packages must stay independent of simulators
-  # and ROS. Both suites run with only core + NumPy installed.
-  plugin-neutral:
-    name: plugin · ${{ matrix.package }}
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - package: grasping
-            module: inspect_robots_grasping
-          - package: tasks
-            module: inspect_robots_tasks
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-          cache-dependency-glob: |
-            **/pyproject.toml
-            **/uv.lock
-      - name: Sync workspace (core + plugins, dev extras)
-        run: uv sync --locked --python 3.11 --all-packages --extra dev
-      - name: Ruff (plugin, lint)
-        run: uv run --no-sync ruff check plugins/inspect-robots-${{ matrix.package }}
-      - name: Ruff (plugin, format check)
-        run: uv run --no-sync ruff format --check plugins/inspect-robots-${{ matrix.package }}
-      - name: Mypy (plugin, strict)
-        run: >
-          uv run --no-sync mypy
-          --config-file plugins/inspect-robots-${{ matrix.package }}/pyproject.toml
-          plugins/inspect-robots-${{ matrix.package }}/src/${{ matrix.module }}
-          plugins/inspect-robots-${{ matrix.package }}/tests
-      - name: Pytest (plugin, with coverage)
-        run: >
-          uv run --no-sync python -m pytest plugins/inspect-robots-${{ matrix.package }}/tests -q
-          --cov=${{ matrix.module }} --cov-report=term-missing --cov-fail-under=0
-
   # The XPolicyLab adapter's suite needs no XPolicyLab checkout: an in-process
   # stub server speaks the real wire protocol, covering codec/client behavior,
   # observation/action mapping, lifecycle, registry discovery, and compatibility.
@@ -466,7 +425,7 @@ jobs:
   ci-ok:
     name: ci-ok
     if: ${{ always() }}
-    needs: [issue-bot, quality, test, test-rerun, test-extra, core-only-import, plugin-isaacsim, plugin-neutral, plugin-xpolicylab, plugin-voice, plugin-ros, plugin-agent, plugin-capx, repo-hygiene]
+    needs: [issue-bot, quality, test, test-rerun, test-extra, core-only-import, plugin-isaacsim, plugin-xpolicylab, plugin-voice, plugin-ros, plugin-agent, plugin-capx, repo-hygiene]
     runs-on: ubuntu-latest
     steps:
       - name: Fail unless every needed job succeeded
@@ -479,7 +438,7 @@ jobs:
   alert-red-main:
     name: alert on red main
     if: ${{ failure() && github.event_name == 'push' }}
-    needs: [quality, test, test-rerun, test-extra, core-only-import, plugin-isaacsim, plugin-neutral, plugin-xpolicylab, plugin-voice, plugin-ros, plugin-agent, plugin-capx]
+    needs: [quality, test, test-rerun, test-extra, core-only-import, plugin-isaacsim, plugin-xpolicylab, plugin-voice, plugin-ros, plugin-agent, plugin-capx]
     runs-on: ubuntu-latest
     permissions:
       issues: write

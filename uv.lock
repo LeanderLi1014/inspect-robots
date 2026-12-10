@@ -760,7 +760,6 @@ version = "0.1.0"
 source = { editable = "plugins/inspect-robots-ros" }
 dependencies = [
     { name = "inspect-robots" },
-    { name = "inspect-robots-grasping" },
     { name = "numpy" },
     { name = "pillow" },
     { name = "websockets" },
@@ -777,7 +776,6 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "inspect-robots", editable = "." },
-    { name = "inspect-robots-grasping", editable = "plugins/inspect-robots-grasping" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.11" },
     { name = "numpy", specifier = ">=1.24" },
     { name = "pillow", specifier = ">=10" },

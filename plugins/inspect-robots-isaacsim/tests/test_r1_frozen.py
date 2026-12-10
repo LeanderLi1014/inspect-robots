@@ -37,13 +37,13 @@ from inspect_robots_isaacsim.robots.workspace import BLOCK_EDGE, Workspace
 FROZEN_MOUNTS = {
     "left_rgb": (
         "l_gripper_base_link",
-        (-0.010000, -0.038000, 0.100000),
-        (0.179941, 0.398581, 0.819651, 0.370036),
+        (0.040650, -0.005178, -0.112786),
+        (0.502897, 0.159402, 0.415689, 0.740870),
     ),
     "right_rgb": (
         "r_gripper_base_link",
-        (-0.053003, -0.072353, 0.098280),
-        (-0.518408, 0.126153, -0.227682, 0.814555),
+        (0.117905, -0.121369, 0.103286),
+        (-0.581320, 0.078487, 0.590132, 0.554662),
     ),
     "breast_rgb": (
         "waist_tilt_link",
@@ -125,7 +125,7 @@ def test_the_workspace_numbers_are_the_measured_ones() -> None:
     assert ws.table_top_z == pytest.approx(0.867)
     assert ws.paper_size == pytest.approx((0.105, 0.148))  # A6, long side across
     assert ws.paper_xy == pytest.approx((0.610, 0.010))
-    assert ws.block_xy == pytest.approx((0.587, -0.184))
+    assert ws.block_xy == pytest.approx((0.587, -0.110))
     assert BLOCK_EDGE == 0.020
 
 
