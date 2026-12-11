@@ -288,14 +288,15 @@ class R1Governor:
     for penetration and limit violations.
     """
 
-    #: Lowest EE point allowed with the tool vertical. The jaw centre sits
-    #: 134.7 mm below the EE and the pads extend to about 160 mm below it; the
-    #: grasp pose itself commands z ~1.022, so 1.015 admits the grasp while
-    #: refusing a command that would drive the pads into the table.
-    MIN_EE_Z = 1.015
-    #: With the jaws closed the payload hangs ~147 mm below the EE; below this
-    #: height a closed-jaw move would drag the block through the table.
-    MIN_CLOSED_EE_Z = 1.020
+    #: Robot/gripper geometry, not table height: the jaw centre sits 134.7 mm
+    #: below the EE and the pads extend to about 160 mm below it, so the open
+    #: floor is 148 mm above whatever surface the cell stands on. The sim table
+    #: (0.867) therefore gives the historic 1.015. A different cell passes its
+    #: own Workspace; reusing this cell's absolute height would be unsafe.
+    OPEN_JAW_CLEARANCE = 0.148
+    #: Closed jaws hang the block ~147 mm below the EE; 153 mm above the table
+    #: keeps it out of the surface.
+    CLOSED_JAW_CLEARANCE = 0.153
 
     def __init__(
         self,
@@ -307,6 +308,10 @@ class R1Governor:
         self.ws = workspace or Workspace()
         self.x_range = x_range
         self.y_range = y_range
+        # Floors are table-relative so the same robot on a different table
+        # cannot inherit the sim's absolute heights.
+        self.min_ee_z = self.ws.table_top_z + self.OPEN_JAW_CLEARANCE
+        self.min_closed_ee_z = self.ws.table_top_z + self.CLOSED_JAW_CLEARANCE
 
     def pre_check(self, waypoints: np.ndarray) -> str | None:
         """Reject a move whose waypoints are outside the safe workspace.
@@ -323,15 +328,15 @@ class R1Governor:
         # refusing a move that starts there would also refuse the lift that
         # rescues it. A monotone path to a safe target is what matters.
         x, y, z, grip = (float(v) for v in rows[-1, [0, 1, 2, 5]])
-        if z < self.MIN_EE_Z:
+        if z < self.min_ee_z:
             return (
-                f"EE z {z:.3f} is below the safe floor {self.MIN_EE_Z:.3f}: "
+                f"EE z {z:.3f} is below the safe floor {self.min_ee_z:.3f}: "
                 "the pads would enter the table"
             )
-        if grip <= 0.5 and z < self.MIN_CLOSED_EE_Z:
+        if grip <= 0.5 and z < self.min_closed_ee_z:
             return (
                 f"closed jaws at EE z {z:.3f} would drag the block through the table; "
-                f"keep closed-jaw moves at z >= {self.MIN_CLOSED_EE_Z:.3f}"
+                f"keep closed-jaw moves at z >= {self.min_closed_ee_z:.3f}"
             )
         if not self.x_range[0] <= x <= self.x_range[1]:
             return f"x {x:.3f} is outside the safe workspace {self.x_range}"

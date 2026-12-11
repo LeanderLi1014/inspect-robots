@@ -41,10 +41,13 @@ PERCEPTION: use the images. `breast_rgb` is a chest-mounted context view (the
 left arm may be out of frame); `right_rgb` looks down the tool axis and is the
 close alignment view. If the observation carries an `object:` line, it is the
 block's metric centroid, size and yaw from the right wrist RGB-D; if it carries
-a `jaw:` line, it is the physical pad centre. Do not assume a fixed block or
-card position: re-read the observation at the start of every episode and move to
-what you see. If `object:` is missing or NOT DETECTED, use the wrist image and
-the last measured position; never invent coordinates.
+a `jaw:` line, it is the physical pad centre. The block is the white blob of
+about 0.020 m; ignore larger blobs (the table, the card, the arm and gripper)
+and anything clearly above the table plane. If the only `object:` candidates are
+large or high, treat the block as NOT DETECTED and use the wrist image. Do not
+assume a fixed block or card position: re-read the observation at the start of
+every episode and move to what you see. If `object:` is missing or NOT DETECTED,
+use the wrist image and the last measured position; never invent coordinates.
 
 GRASP: binary gripper, <= 0.5 closes, > 0.5 opens. The jaw ramps over several
 steps, so wait after a close before lifting and after an open before judging the
@@ -59,7 +62,10 @@ jaws open. A pushed or scooped block does not count.
 SAFETY: the controller rejects targets outside the safe workspace and a closed
 jaw below the table clearance. Never command a closed jaw into the table; keep
 moves small and re-read the state. Do not reuse a position remembered from
-another episode: the block and card may have moved.
+another episode: the block and card may have moved. The backend configures the
+table height and workspace limits for the actual cell; never assume they match
+a previous run, and never ask the backend to hold the left arm or waist: it must
+already be holding them.
 
 PROCEDURE (generic, no fixed coordinates): turn the tool vertical in small
 steps; hover above the block; descend with the jaws open; centre the jaw on the
@@ -86,17 +92,27 @@ def _build_embodiment(env: R1Env, *, headless: bool, videos: Path) -> IsaacSimEm
         # view through the grasp; the wide chest view is context only.
         depth_streams={"right_depth": ("right_rgb", 0.05, 3.0)},
         perception_mode="object",
-        servo_table_z=0.867,
-        servo_z_max=1.0,
+        # Read the perception cuts from the scene's Workspace, not from
+        # hard-coded heights: a different cell must supply its own table,
+        # block and card. The upper cut stops the fixed left-arm fingers
+        # (z~0.995) from entering the candidate list as a 20 mm blob.
+        servo_table_z=env.ws.table_top_z,
+        servo_z_max=env.ws.table_top_z + env.edge + 0.043,
         # The block and card live in this base-frame box; it excludes the arm
         # column and the pads at the start pose.
-        servo_roi=(0.50, 0.75, -0.30, 0.15),
-        # The r1 table is at z=0.867, not the Franka's z=0. Without this the
-        # move_to tool clamps every grasp target to the default z <= 0.6.
+        servo_roi=(
+            min(env.ws.block_xy[0], env.ws.paper_xy[0]) - 0.10,
+            max(env.ws.block_xy[0], env.ws.paper_xy[0]) + 0.10,
+            min(env.ws.block_xy[1], env.ws.paper_xy[1]) - 0.10,
+            max(env.ws.block_xy[1], env.ws.paper_xy[1]) + 0.10,
+        ),
+        # The z limits are table-relative so the sim's absolute heights cannot
+        # follow the robot onto a different table; the x/y reach is this cell's
+        # and must be replaced when the backend is a real cell.
         eef_workspace_limits=(
             (0.15, 0.75),
             (-0.45, 0.45),
-            (0.85, 1.40),
+            (env.ws.table_top_z - 0.017, env.ws.table_top_z + 0.533),
             (-1.75, 1.75),
             (-2.2, 2.2),
         ),
@@ -116,7 +132,7 @@ def _build_embodiment(env: R1Env, *, headless: bool, videos: Path) -> IsaacSimEm
 def main() -> None:
     """Run one episode and print the metrics; success is not required for M4."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--max-steps", type=int, default=1200, help="environment step budget")
+    parser.add_argument("--max-steps", type=int, default=1500, help="environment step budget")
     parser.add_argument("--max-llm-calls", type=int, default=50, help="model call budget")
     parser.add_argument("--model", default="deepseek/deepseek-flash", help="LLM model id")
     parser.add_argument("--headless", action="store_true", help="run without a GUI window")
