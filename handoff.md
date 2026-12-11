@@ -2,6 +2,174 @@
 
 > 每个窗口完成后更新此文件，方便下一个 agent 接上。目标：打通 Inspect Robots 在 Isaac Sim 上的仿真。
 
+## 最新窗口：夹爪桥接完成 + 编译 22/22 全通过 + 方案A（关节空间任务）已落地
+
+### 本轮结论（下一步先看这里）
+
+1. **夹爪桥接已完整实现并做语法/导入验证**（真机可用路径）。
+2. **r1_baseline 在本机编译 22/22 全通过**（colcon `Summary: 22 packages finished`）。
+   - 依赖链已全部补齐：`librealsense2 / behaviortree-cpp(v4) / behaviortree-cpp-v3 / libcurl4-openssl-dev / libmosquitto-dev / libserial-dev`。
+   - anaconda 污染缓存已自动清理，`r1_motion / r1_hardware / r1_orchestration / r1_statusmachine / mqtt_client / r1_bringup / process_manage / r1_hardwaremonitor` 全部编过。
+   - `./scripts/r1/r1_setup.sh --no-deps` 验证输出：[4/5] 8 个关键包全 `[OK]`，[5/5] 4 个 inspect_robots 插件全 `[OK]`。
+3. **inspect-robots Python 依赖已装齐**：`.venv` 内有 `inspect_robots / inspect_robots_ros / inspect_robots_tasks / inspect_robots_agent`（`uv pip install -e plugins/...`）。
+4. **能力不匹配硬阻塞已用「方案A」解决**：新增关节空间任务 `pick_place_joint`（`plugins/inspect-robots-tasks/.../pick_place.py`）。
+   - 目标/场景/步数（900）与 `pick_place` 相同，但 `required_capabilities = frozenset()`，不再要求 RGB/深度/标定/末端位姿/笛卡尔。
+   - 真机 `RosEmbodiment` 无法给 privileged success，故该任务用 `operator` scorer，靠 `operator` grader 记人工判定。
+   - `r1_pick_place.py` 默认 `--task pick_place_joint --grader operator`（`--grader none` 可关；无判定时记失败）。
+   - 已用 `check_compatibility(stub_policy, RosEmbodiment, pick_place_joint)` 验证：**0 errors / 0 warnings**。
+   - 单测 `plugins/inspect-robots-tasks/tests/test_pick_place.py` 5 项全过。
+
+### 关键修复：anaconda 污染旧 CMake 缓存（libcurl + ncurses 同一根因）
+
+`r1_motion` 报 `undefined reference to curl_easy_init@CURL_OPENSSL_4`。
+根因是**在 anaconda 污染的环境下编译过，旧的 CMake 缓存把 anaconda 的 libcurl 路径烘焙进去了**。
+同一根因还让 `r1_statusmachine` 链接 `libbehaviortree_cpp_v3.so` 时报
+`undefined reference to noecho@NCURSES6_5.0.19991023`：旧缓存把
+`-Wl,-rpath-link,...,/home/li/anaconda3/lib` 写进链接行，链接器就去 anaconda 的
+假 `libncurses.so.6`（只导出无版本号 `Base` 符号）里找，自然找不到。
+修复：`r1_setup.sh` 现在会在编译前**扫描所有 `build/*/CMakeCache.txt`，删除任何含 anaconda 的包缓存**，
+再在去掉 anaconda 的 PATH 里重编（`--clean` 可全清重编）。
+
+### 夹爪桥接设计（为什么不是简单一个 topic→action）
+
+- 命令：`/inspect/gripper`(Float64, 0=开 1=合) → 映射 0–100% → `DualGripperCommand` action（带 2% 死区去重）。
+- **状态（关键）**：`RosEmbodiment` 要求**同一条 JointState 消息**里同时含 j8–j14 和名为 `gripper` 的关节，
+  但真机上 `/joint_states`（关节广播器，arm）与 `/gripper_joint_states`（gripper_driver，手指）是**两个不同节点/话题**，
+  且单条 JointState 是“部分消息”，不会自动合并 → 直接喂 `/joint_states` 会因缺 `gripper` 抛错。
+- 因此 `gripper_bridge.py` 额外做**合并重发布**：订阅 `/joint_states` + `/gripper_joint_states`，
+  输出 `/inspect/joint_states`（arm 全部关节 + 合成 `gripper` 关节）。
+  手指位置单位：`pos = -0.02*(100-pct)/100 ∈ [-0.02(开), 0]`，故 `闭合比例 = clamp(1 + pos/0.02, 0, 1)`。
+  `r1_pick_place.py` 的 `joint_states_topic` 已指向 `/inspect/joint_states`。
+
+### 本机验证过的点
+
+- ROS 2 Jazzy + 去 anaconda 后 `/usr/bin/python3` 有 `rclpy`。
+- **两个解释器分工**（重要）：`gripper_bridge.py` 用系统 `python3`（要 `rclpy`/`r1_interfaces`）；
+  `r1_pick_place.py` 用项目 `.venv/bin/python`（要 `inspect_robots` 及插件）。`r1_bringup.sh` 已分别用 `python3` 与 `"$VENV_PYTHON"` 调用。
+- **anaconda 二次污染**：除 PATH 外 `PYTHONPATH` 也会让 `ros2 pkg list` 报错/误报 MISSING。`r1_setup.sh` 的 [4/5] 校验改为在 `env -i` 干净子环境里 `source` 后取 `ros2 pkg list`，已修掉假 `[MISSING]`。
+- `from r1_interfaces.action import DualGripperCommand` 在 `source r1_baseline/install/setup.bash` 后可导入。
+- `gripper_bridge.py` / `r1_pick_place.py` 语法通过，`sensor_msgs/rclpy/r1_interfaces` 导入通过。
+- right_arm_controller 类型 = `joint_trajectory_controller/JointTrajectoryController`，关节 j8–j14，`command_interfaces:[position]`；
+  Jazzy 的 JTC 有 `<controller>/joint_trajectory` 话题接口，`r1_pick_place.py` 的 `command_topic` 与之一致。
+
+### 未验证（无 GPU / 缺依赖 / 无真机）
+
+- 未真正 launch r1_bringup（仿真需完整编译；真机需在机器人电脑上）。
+- 未跑过 eval（能力不匹配会先报错，见硬阻塞）。
+- `/right_arm_controller/joint_trajectory` 是否被 JTC 接受单点轨迹、合并 joint_states 的时延/频率，需上机确认。
+
+### 已决策：采用方案A（关节空间任务）
+
+`pick_place` 能力集是给 Isaac Sim 这种“相机+深度+标定+末端位姿+笛卡尔”后端写的。真机的取舍：
+- **A（已选并实现）**：新增关节空间任务 `pick_place_joint`（能力集为空，与 `RosEmbodiment` 对齐），成功判定改用 `operator` grader/scorer。
+- **B（未做，备选）**：给 `RosEmbodiment` 补齐相机 RGB、深度、标定、末端位姿、笛卡尔——工作量大，且现有适配器不支持深度/标定/笛卡尔。
+- **真实夹取的成功判定**：真机没有 privileged success，已确立由操作员在每个 trial 结束后 `y/n` 判定（也可换 `--grader vlm` 但需配置相机与 API key）。
+
+### 方案A上机仍需确认
+
+- `pick_place_joint` 只解除“能力集”阻塞；真机能否真抓到取决于 agent policy 在**无视觉**（当前 `r1_pick_place.py` 未配置相机）下的表现，夹取质量需上机看。
+- 若想给 agent 视觉反馈，可在 `RosEmbodiment(...)` 加 `cameras="..."` 并改用 `vlm` grader；这属于方案B的一部分，非必需。
+
+---
+
+
+## 本窗口：R1 夹方块 ROS 包装脚本 + 夹爪桥接 + 编译（离线完成，部分验证）
+
+### 用户目标
+
+将 note.md 中 r1_baseline 验证成功的模式（source ROS → export ROS_DOMAIN_ID → ros2 launch → 运行行为）应用到 inspect-robots 的 R1 夹方块。只改 inspect-robots，不动 r1_baseline-feature-dingkou。
+
+### 已落地
+
+#### 核心脚本（3 个文件）
+
+| 文件 | 说明 |
+|---|---|
+| `scripts/r1/r1_bringup.sh` | 8 步包装脚本，完全模仿 note.md 流程 |
+| `scripts/r1/r1_pick_place.py` | Python runner，用 RosEmbodiment 跑 pick_place |
+| `scripts/r1/gripper_bridge.py` | 夹爪桥接节点：`/inspect/gripper` Float64 → DualGripperCommand action |
+
+#### 辅助脚本
+
+| 文件 | 说明 |
+|---|---|
+| `scripts/r1/r1_setup.sh` | 目标机器一键初始化（依赖安装 + colcon build + 验证） |
+
+#### r1_bringup.sh 8 步流程
+
+| 步骤 | 内容 |
+|------|------|
+| 1 | source /opt/ros/jazzy/setup.bash |
+| 2 | source `<r1_baseline>/install/setup.bash` |
+| 3 | export ROS_DOMAIN_ID=181 (sim) / 71 (real) + DDS 配置 |
+| 4 | ros2 launch 机器人栈（或最小回退模式） |
+| 5 | 单独起 rosbridge |
+| 6 | 启动夹爪桥接 |
+| 7 | 等待 rosbridge 就绪 |
+| 8 | 运行 inspect-robots eval |
+
+#### 夹爪桥接设计
+
+```
+RosEmbodiment                   gripper_bridge.py           R1
+─────────────                   ────────────────           ──
+publish /inspect/gripper  ──→   订阅 Float64          ──→  DualGripperCommand
+(Float64, 0=open 1=closed)     映射 0→0%, 1→100%          action server
+                                DEADBAND=2% 去重           /gripper_driver/
+                                                           dual_gripper_command
+```
+
+- 使用 r1_interfaces.action.DualGripperCommand（已编译通过）
+- speed_pct=50, force_pct=50, timeout=5s（常量，安全默认值）
+- DEADBAND=0.02 防止 RosEmbodiment 10 Hz 发布淹没 action server
+
+### 编译状态
+
+| 包 | 状态 | 说明 |
+|---|---|---|
+| r1_interfaces | ✅ 已编译 | gripper_bridge.py 所需 action 类型导入验证通过 |
+| r1_robot_description_* | ✅ 已编译 | URDF 可用 |
+| r1_bringup | ❌ 未编译 | 依赖 r1_motion → 因 curl 链接错误失败 |
+| r1_hardware | ❌ 未编译 | 缺少 fairino SDK (vendor 私有依赖) |
+| r1_motion | ❌ 未编译 | libcurl 版本不兼容 |
+
+开发机上不能完整编译 r1_baseline（缺 fairino SDK / realsense2 / libcurl 冲突）。
+目标真机机器上运行 `./scripts/r1/r1_setup.sh` 即可完成编译。
+
+### 验证结果
+
+- bash 语法检查通过（r1_bringup.sh, r1_setup.sh）
+- Python 语法检查通过（r1_pick_place.py, gripper_bridge.py）
+- 关节名与 `inspect_robots_isaacsim.robots.r1.RIGHT_ARM_JOINTS` 一致
+- `r1_interfaces.action.DualGripperCommand` 导入验证通过
+
+### 未验证 / 下一步
+
+1. **目标机器实跑**：在真机或能完整编译 r1_baseline 的机器上运行 `r1_setup.sh`，然后 `r1_bringup.sh --mode real`
+2. **仿真全链路**：需要一个能完整编译 r1_baseline 的环境才能跑仿真模式（--mode sim）
+3. **夹爪方向**：bridge 假设 0=open(0%)、1=closed(100%)；如果物理想反，交换 `gripper_low`/`gripper_high`
+4. **`inspect-robots` 包安装**：目标机器需 `pip install inspect-robots inspect-robots-ros inspect-robots-tasks inspect-robots-agent`
+
+### 启动命令备忘
+
+```bash
+# 首次: 初始化环境 (在目标机器上)
+R1_BASELINE=/home/aitu/r1_baseline ./scripts/r1/r1_setup.sh
+
+# 真机
+R1_BASELINE=/home/aitu/r1_baseline ./scripts/r1/r1_bringup.sh --mode real
+
+# 真机只启动栈 + 手动调试
+R1_BASELINE=/home/aitu/r1_baseline ./scripts/r1/r1_bringup.sh --mode real --skip-eval
+
+# 手动跑 eval
+python scripts/r1/r1_pick_place.py --mode real --policy agent
+```
+
+---
+
+## 本窗口：pour 启动命令离线预检（未启动 GPU）
+
 ## 本窗口：pour 启动命令离线预检（未启动 GPU）
 
 ### 结论

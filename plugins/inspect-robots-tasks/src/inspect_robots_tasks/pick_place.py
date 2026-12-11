@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import replace
 
 from inspect_robots.embodiment import (
     CAMERA_CALIBRATION,
@@ -14,7 +15,7 @@ from inspect_robots.embodiment import (
 from inspect_robots.registry import task
 from inspect_robots.rubric import Rubric
 from inspect_robots.scene import Scene, Target
-from inspect_robots.scorer import success_at_end
+from inspect_robots.scorer import operator_scorer, success_at_end
 from inspect_robots.task import Task
 
 INSTRUCTION = (
@@ -35,6 +36,11 @@ REQUIRED_CAPABILITIES = frozenset(
     }
 )
 REQUIRED_TOOLS = ("move_to", "sleep", "done", "give_up")
+
+#: The joint-space variant needs no perception/cartesian capabilities beyond the
+#: base action/observation contract, so a pure joint-position embodiment (e.g.
+#: the ROS R1 arm) is compatible.
+JOINT_REQUIRED_CAPABILITIES: frozenset[str] = frozenset()
 
 
 @task("pick_place")
@@ -86,4 +92,34 @@ def pick_place_task(
             "grading": "automatic",
         },
         required_capabilities=REQUIRED_CAPABILITIES,
+    )
+
+
+@task("pick_place_joint")
+def pick_place_joint_task(
+    *,
+    instruction: str = INSTRUCTION,
+    scenes: Sequence[Scene] | None = None,
+    max_steps: int = 900,
+) -> Task:
+    """Joint-space ``pick_place`` for embodiments that cannot perceive.
+
+    Same goal, scene and horizon as :func:`pick_place_task`, but it drops the
+    RGB/depth/calibration/end-effector-pose/cartesian capability requirements so
+    a pure joint-position embodiment (e.g. the ROS R1 arm) is compatible.
+
+    Such an embodiment cannot raise the privileged ``success`` termination that
+    :func:`pick_place_task`'s scorer reads, so this variant is scored from a
+    recorded judgement instead (``operator`` scorer). Run it with a grader,
+    e.g. ``eval(..., grader="operator")``, to capture that verdict; without one
+    the trial scores as a failure.
+    """
+    base = pick_place_task(instruction=instruction, scenes=scenes, max_steps=max_steps)
+    goal = base.task_rubrics[0]
+    return replace(
+        base,
+        name="pick_place_joint",
+        rubrics=(replace(goal, scorer=operator_scorer()),),
+        metadata={**base.metadata, "grading": "operator"},
+        required_capabilities=JOINT_REQUIRED_CAPABILITIES,
     )
