@@ -5,11 +5,11 @@ Two jobs:
 1. **Gripper command** — the RosEmbodiment publishes a normalized gripper
    command (0.0 = open, 1.0 = closed) to ``/inspect/gripper``.  This node
    forwards it to the R1's native ``DualGripperCommand`` action on
-   ``/gripper_driver/dual_gripper_command`` (mapping 0–1 → 0–100 %).
+   ``/gripper_driver/dual_gripper_command`` (mapping 0-1 to 0-100 %).
 
 2. **Joint-state merge** — the arm's ``/joint_states`` and the gripper's
    ``/gripper_joint_states`` are published by *different* nodes, and
-   RosEmbodiment requires every configured joint (j8–j14 **and** a gripper
+   RosEmbodiment requires every configured joint (j8-j14 **and** a gripper
    entry) in a *single* JointState message.  This node republishes a merged
    ``/inspect/joint_states`` that adds a joint named ``gripper`` holding the
    normalized closed fraction derived from the finger feedback.
@@ -27,9 +27,10 @@ from __future__ import annotations
 import sys
 
 import rclpy
+from r1_interfaces.action import DualGripperCommand
 from rclpy.action import ActionClient
 from rclpy.node import Node
-from r1_interfaces.action import DualGripperCommand
+from rclpy.qos import QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import JointState
 from std_msgs.msg import Float64
 
@@ -83,8 +84,11 @@ class GripperBridge(Node):
 
         # Joint-state merge: input arm + fingers, output merged.
         self._merged_pub = self.create_publisher(JointState, MERGED_JOINT_STATES_TOPIC, 10)
+        # gripper_driver publishes finger states with SensorDataQoS (BEST_EFFORT);
+        # a default RELIABLE subscription would silently receive nothing.
+        finger_qos = QoSProfile(depth=5, reliability=ReliabilityPolicy.BEST_EFFORT)
         self.create_subscription(
-            JointState, FINGER_JOINT_STATES_TOPIC, self._on_finger_state, 10,
+            JointState, FINGER_JOINT_STATES_TOPIC, self._on_finger_state, finger_qos,
         )
         self._arm_sub = self.create_subscription(
             JointState, ARM_JOINT_STATES_TOPIC, self._on_arm_state, 10,
@@ -97,7 +101,7 @@ class GripperBridge(Node):
 
     # -- gripper command path -------------------------------------------------
     def _on_gripper(self, msg: Float64) -> None:
-        """Map 0.0–1.0 → 0 %–100 % position and call the action."""
+        """Map 0.0-1.0 to 0 %-100 % position and call the action."""
         closed = _clamp01(float(msg.data))
         self._last_cmd_closed = closed
         pct = closed * 100.0
@@ -134,7 +138,7 @@ class GripperBridge(Node):
 
         names = [n for n in msg.name if n != GRIPPER_JOINT_NAME]
         positions = [
-            float(p) for n, p in zip(msg.name, msg.position) if n != GRIPPER_JOINT_NAME
+            float(p) for n, p in zip(msg.name, msg.position, strict=True) if n != GRIPPER_JOINT_NAME
         ]
         names.append(GRIPPER_JOINT_NAME)
         positions.append(closed)
@@ -147,6 +151,7 @@ class GripperBridge(Node):
 
 
 def main() -> None:
+    """Run the gripper bridge node until interrupted."""
     rclpy.init(args=sys.argv)
     try:
         rclpy.spin(GripperBridge())

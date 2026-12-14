@@ -2,7 +2,19 @@
 
 > 每个窗口完成后更新此文件，方便下一个 agent 接上。目标：打通 Inspect Robots 在 Isaac Sim 上的仿真。
 
-## 最新窗口：夹爪桥接完成 + 编译 22/22 全通过 + 方案A（关节空间任务）已落地
+## 最新窗口（2026-12-11，第二轮）：相机接入 + 真机 action 命令通道完成
+
+详见 §81 / §82。一句话：`RosEmbodiment` 已能读 R1 共享内存 RGB（`--shm-cameras`），
+真机命令走 `--arm-command action`（`arm_action_bridge.py` → FollowJointTrajectory），
+两项都在 mock 上端到端验证通过。下一步只剩换真机前的端点/工作空间标定清单。
+
+## 上一窗口：ROS 侧 `eef_abs` + MoveIt IK 打通，mock 端到端验证通过
+
+详见 §80。一句话：真机路径现在和 Isaac 用同一套 `[x, y, z, yaw, pitch, gripper]` 接口，
+`RosEmbodiment` 内部用 `/compute_ik` 解关节角发 JTC；mock 上位置/角度回读误差 0，
+夹爪 0→1→0 真实跟踪。下一步是相机（RGB+深度）与 `pick_place` 任务兼容性。
+
+## 上一窗口：夹爪桥接完成 + 编译 22/22 全通过 + 方案A（关节空间任务）已落地
 
 ### 本轮结论（下一步先看这里）
 
@@ -69,6 +81,30 @@
 
 - `pick_place_joint` 只解除“能力集”阻塞；真机能否真抓到取决于 agent policy 在**无视觉**（当前 `r1_pick_place.py` 未配置相机）下的表现，夹取质量需上机看。
 - 若想给 agent 视觉反馈，可在 `RosEmbodiment(...)` 加 `cameras="..."` 并改用 `vlm` grader；这属于方案B的一部分，非必需。
+
+### 本轮补充：RViz 开关 + 死 entry point 修复（2026-12-11）
+
+- `r1_bringup.sh` 新增 `--rviz`（`R1_RVIZ=true` 等同），sim/real 都传 `rviz:=$RVIZ`；默认关，`DISPLAY` 为空时告警。
+  仿真用 r1_baseline 自带 mock 后端（`mock_components/GenericSystem` + `ros2_controllers_mock.yaml`，无物理），RViz 只做可视化。
+- 澄清：**不需要**把夹爪并进 `/joint_states`。r1_baseline 已有 `joint_state_aggregator` 把
+  `/joint_states` + `/gripper_joint_states` 合并为 `/joint_states_combined`，RSP / MoveIt / motion_server 都订阅它，
+  RViz 里夹爪指尖本来就会动。我们只发独立的 `/inspect/joint_states`，零修改 r1_baseline。
+- 修复 `plugins/inspect-robots-tasks/pyproject.toml` 的死 entry point（`pour` → `pick_place` + `pick_place_joint`），
+  重装 editable 后 registry 无 warning；`tasks: ['cubepick-reach', 'pick_place', 'pick_place_joint']`，插件 5 tests 通过。
+- 本机跑 sim 的唯一阻塞：`rosbridge_server` 未安装（`/opt/ros/jazzy/share/rosbridge_server` 不存在）。
+  `sudo apt install ros-jazzy-rosbridge-server` 后：
+  `R1_BASELINE=... ./scripts/r1/r1_bringup.sh --mode sim --rviz`（默认 agent 需 LLM key；纯动作演示用 `--policy scripted`）。
+- Gazebo 物理仿真可选（需 `ros-jazzy-ros-gz`，本机未装），不是 RViz 显示的前提。
+- **仿真后端字段**：`r1_bringup.sh --mode sim --sim-backend rviz|isaac`（默认 rviz；env `R1_SIM_BACKEND`）。
+  `isaac` 分支直接 exec `plugins/inspect-robots-isaacsim/scripts/run_pick_place_r1.py`（默认 headless，`--isaac-gui` 显示窗口），
+  使用 `R1_ISAAC_PYTHON`（默认 `/media/li/1/isaac6_env/bin/python`）并自动加载 `.env`。本机确认有 isaaclab/isaacsim + RTX 5090。
+- **RViz 场景 marker（视觉用）**：新增 `scripts/r1/r1_scene_markers.py`，订阅方 RViz 加一个 Marker display 指向
+  `/r1_scene_markers` 即可看到桌子（0.9×0.8，顶面 z=0.867）、A6 纸板、20 mm 方块（坐标镜像 `Workspace`）。
+  `--rviz` 时由 `r1_bringup.sh` 自动启动。mock 无物理，方块不会真的被夹起。
+- 跑 sim 时修了两个脚本 bug：
+  1) `ros2 pkg list | grep -q` 在 `set -o pipefail` 下会因 SIGPIPE 误报“包不存在”（已改成先存变量再 grep）；
+  2) `cyclonedds_robot.xml` 把网卡 pin 到真机 `end0`，非真机会导致 `rmw_create_node: failed to create domain`，
+     现在只在 `--mode real` 使用该配置，仿真走默认网卡。
 
 ---
 
@@ -6805,3 +6841,326 @@ RESULT: success True  (grasped True; on card True)
 
 测试：`test_r1_env + test_r1_robot + test_r1_asset` 39 passed；ruff 全绿。
 仍未提交代码。
+
+## 80. ROS 侧 `eef_abs` + MoveIt IK 打通（2026-12-11）
+
+### 一、目标
+
+让真机/`rviz` mock 的 `RosEmbodiment` 和 Isaac 走同一套接口：
+action `[x, y, z, yaw, pitch, gripper]`（`move_to`），内部解 IK 后发
+`/right_arm_controller/joint_trajectory`；状态里给 `("eef", (6,), eef_pos)`，
+使核心 `tools.py` 的 `move_to` 参考状态匹配逻辑在两端一致。
+
+### 二、改动
+
+- `plugins/inspect-robots-ros/src/inspect_robots_ros/_msgs.py`
+  - 新增 `parse_joint_state_arrays`（不过滤的 IK/FK seed）、`_duration`、`_robot_state`；
+  - `build_get_position_ik` / `parse_moveit_error_code` / `parse_ik_solution`；
+  - `build_compute_fk` / `parse_compute_fk`（返回 `[x,y,z,qw,qx,qy,qz]`）。
+- `plugins/inspect-robots-ros/src/inspect_robots_ros/embodiment.py`
+  - `action_mode="joint_pos" | "eef_abs"`；eef 模式要求 ROS2、
+    `ik_group/ik_link/ik_frame/ik_seed_topic`，禁止 `eef_pose_topic`；
+  - 常量与 Isaac 对齐：topdown `(1,0,0,0)`、`yaw_pitch`、
+    `_EEF_MAX_STEP`、`eef_low/high`（R1 默认 `0.15,-0.45,0.85,-1.75,-2.2`
+    / `0.75,0.45,1.40,1.75,2.2`）；
+  - 状态字段 `eef`、语义 `eef_abs_pose`，capabilities 加
+    `CARTESIAN_CONTROL / EEF_POSE_FEEDBACK / RGB`；
+  - `_solve_ik`（`/compute_ik`，seed 用 `/joint_states_combined`）、
+    `_query_eef_pose`（`/compute_fk`，观测里的 `eef` 由 FK 回读）。
+- `scripts/r1/r1_pick_place.py`
+  - `--action-mode {joint_pos,eef_abs}`；IK 常量：
+    group `right_arm`、link `r_gripper_base_link`（= Isaac `r1.EE_BODY`）、
+    frame `robot_base_link`、seed `/joint_states_combined`；
+  - **修复**：`gripper_command_type="float64"`（ROS2 默认是
+    `Float64MultiArray`，bridge 订阅的是 `Float64`，之前命令根本发不到）；
+  - **修复**：eval 结果打印改用 `log.samples` / `scene_result.reduced`
+    （旧代码迭代 `log.results`，mypy 报 `EvalResults` 不可迭代）。
+- `scripts/r1/gripper_bridge.py`
+  - `/gripper_joint_states` 改为 **BEST_EFFORT** 订阅（驱动端是
+    SensorDataQoS，默认 RELIABLE 收不到手指反馈，合并出的 `gripper`
+    一直是命令值而不是实测值）；
+  - 顺手清掉 en dash / zip strict / docstring 的 lint 问题。
+- `scripts/r1/r1_bringup.sh`：`INSPECT_ACTION_MODE` 透传 `--action-mode`。
+- 测试：`plugins/inspect-robots-ros/tests/test_ros_embodiment.py` 新增
+  eef 空间、参数校验、yaw/pitch 四元数往返 3 个用例；**140 passed**。
+
+### 三、验证（mock，ROS_DOMAIN_ID=181）
+
+- `ruff check`（插件 src + scripts/r1）与 `mypy` 全绿。
+- 实跑 `_ros_embodiment(..., action_mode="eef_abs")`，目标
+  `[0.4, 0.3, 1.0, 0.4, 0.2, ·]`：
+  - `pos_err=0.000`、`ang_err=0.000`（yaw/pitch 精确回读）；
+  - 夹爪命令 0 → 1 → 0，观测 `gripper` 依次 `0.00 → 1.00 → 0.00`（实测手指）。
+- 已知 mock 限制：初始腰部 `j16=1.57`，Isaac 场景 marker 区域大多不可达；
+  IK 可达性依赖当前 seed（同一目标在不同臂位姿态下可能 -31），
+  真机上线前需要按实际工作空间标定 `R1_EEF_LOW/HIGH`。
+
+### 四、踩过的坑
+
+1. **四元数顺序**：`parse_compute_fk` 返回 `[x,y,z,qw,qx,qy,qz]`，
+   而 `_quat_yaw_pitch_xyzw` 收 `(x,y,z,w)`；不换序会把 identity 当成
+   绕 x 180°，观测 yaw 恒为 π。已换算。
+2. **Jazzy GetPositionIK 字段**：只有 `timeout`，没有
+   `ik_timeout / minimize_distance / ik_attempts`，多余字段会被 rosbridge 拒绝。
+3. **夹爪链路三处断点**（都已修）：rosbridge 发布的类型、bridge 订阅手指
+   的 QoS、合并状态默认回落到命令值。
+4. 长时间跑 mock 栈后 `gripper_driver` 的 service/action 会挂死
+   （RTPS `payload size ... history payload size` 报错，`ros2 param get`
+   都超时）；重启整个 mock 栈即可恢复，不是代码问题。
+
+### 五、下一步
+
+1. 相机：接 4 路 D405 的 RGB+深度（`cameras=` + depth stream +
+   `ObjectPerception`），补 `METRIC_DEPTH / CAMERA_CALIBRATION`，再试
+   `pick_place` 任务（当前仍用 `pick_place_joint` + operator 判分）。
+2. `pick_place` 任务在真机的 success 判定（privileged 状态缺失）需要设计
+   operator/VLM 判分路径。
+3. 真机标定：`R1_EEF_LOW/HIGH`、IK frame/link、`/joint_states_combined` 可用性。
+4. mock 栈当前在跑（`/tmp/r1_sim.log`），不再需要时 kill 整个进程组即可。
+
+## 81. RGB 相机接入 `RosEmbodiment`：R1 共享内存传输（2026-12-11）
+
+### 一、目标
+
+让 `RosEmbodiment` 的观测里出现真实相机图像，mock 与真机共用同一套代码。
+R1 的 `camera_driver` 不发 `sensor_msgs/Image`：它只在 `/camera_frames` 发
+`ImageFrameMeta`，像素写进 `/dev/shm/aitu_camera_<camera_id>`（AITUIMG2）。
+rosbridge 客户端只保留每个 topic 的最新一条，元数据会被丢弃，所以**不走
+rosbridge 传像素**，直接在客户端 mmap 共享内存。
+
+### 二、改动
+
+- 新增 `plugins/inspect-robots-ros/src/inspect_robots_ros/_shm_image.py`
+  - `SharedImageReader`：56 字节头 + 每槽 32 字节 seqlock + `stride*height` 像素；
+    按 sequence 找最新槽，读前/读后槽头对比（重试 3 次），写者正在写时返回 None；
+  - 文件被重建时按 inode 自动重开；magic/version/encoding/camera_id/尺寸校验；
+  - `shared_image_path(camera_id)` 与 C++ `sharedImagePath` 一致（非法字符变 `_`）。
+- `embodiment.py`
+  - 新参数 `shm_cameras="name:camera_id:WxH,..."`（或 mapping 形式）+ `shm_dir`；
+    要求 ROS 2，禁止与 `cameras` 重名；
+  - `CameraSpec` 合入 `observation_space.cameras`；eef 模式下 `RGB` capability
+    在 `cameras` 或 `shm_cameras` 任一存在时成立（joint_pos 行为不变）；
+  - 初始化时等待首帧并校验声明分辨率；观测时 `images[name]` 为
+    `(H, W, 3) uint8`，`image_times[name]` 为本地读取时间；
+  - 帧新鲜度：capture_time 不变且超过 `staleness_s` 时抛 `TimeoutError`
+    （驱动停了能被发现）；`close()` 释放所有映射。
+- `scripts/r1/r1_pick_place.py`：新增 `--shm-cameras`（默认关），透传给
+  `_ros_embodiment`；`r1_bringup.sh` 新增 `INSPECT_SHM_CAMERAS` 环境变量。
+- 测试：新增 `tests/test_shm_image.py`（读最新帧/文件缺失/坏 magic/
+  camera_id 不符/路径清洗），`test_ros_embodiment.py` 增加 shm 参数校验、
+  空间与 RGB capability、观测读取、分辨率不符、陈旧帧 5 个用例；**160 passed**。
+
+### 三、验证（mock，ROS_DOMAIN_ID=181，栈在跑）
+
+- `ruff check` + `ruff format` + `mypy` 全绿。
+- 直接读 live 帧：`left/right` 均 `(480, 640, 3) uint8`，前后两次
+  `capture_time_ns` 递增。
+- live `RosEmbodiment(action_mode="eef_abs", shm_cameras="left_rgb:left:640x480,right_rgb:right:640x480")`：
+  capabilities 含 `rgb`，两个 `CameraSpec`，reset/step 都返回两张图，
+  形状/类型正确；eef 状态与动作一致。
+
+### 四、注意 / 坑
+
+1. mock 的相机是合成测试图（纯色/条纹），只证明链路通，不代表感知效果。
+2. R1 全栈目前**没有深度**（`r1_hardware` 无 depth 流）；真机 profile 有
+   `left/right/top/plc/out` 5 路 RealSense color。深度需要另接
+   `pyrealsense2` 或后期用算子/VLM 判分。
+3. 真机上客户端要能读 `/dev/shm/aitu_camera_*`（属主/权限，通常以 `aitu`
+   用户运行），并且与 `camera_driver` 同机。
+4. shm 相机不是 ROS topic，`_all_topics()`/序列等待不包含它们；首帧等待与
+   新鲜度由 `_validate_shm_cameras` / `_note_shm_frame` 负责。
+
+### 五、下一步
+
+1. **Task 2**：`command_type="follow_joint_trajectory"`（真机
+   `/right_arm_controller/follow_joint_trajectory` action），mock 继续用 JTC topic。
+2. 换真机前的端点清单（已和用户约定，届时提醒）：`--mode real`/domain 71、
+   action 命令通道、`/joint_states_combined` 是否存在、`R1_EEF_LOW/HIGH`
+   按真机工作空间标定、相机 shm 权限。
+3. 之后：深度 / `pick_place` 任务兼容（需要 `METRIC_DEPTH` /
+   `CAMERA_CALIBRATION`）。
+
+## 82. 真机命令通道：`FollowJointTrajectory` action（2026-12-11）
+
+### 一、目标
+
+真机控制柜只提供 `/right_arm_controller/follow_joint_trajectory` action，
+mock 本地 JTC 才有 `/right_arm_controller/joint_trajectory` topic。
+rosbridge 不能调用 ROS 2 action，所以加一个机器上运行的小桥接节点：
+`RosEmbodiment` 继续发单点 `JointTrajectory`，桥接转发为 action goal。
+
+### 二、改动
+
+- 新增 `scripts/r1/arm_action_bridge.py`（rclpy，系统 python3 + ROS 源环境）：
+  订阅 `/inspect/arm_trajectory`（`trajectory_msgs/JointTrajectory`），
+  每条消息 `send_goal_async` 到 `/right_arm_controller/follow_joint_trajectory`
+  （`control_msgs/action/FollowJointTrajectory`）；新 goal 到达时由控制器
+  自动抢占旧 goal；只在上一个 goal 还没 accepted 时丢帧，避免 future 堆积。
+  支持 `--topic` / `--action` 覆盖。
+- `scripts/r1/r1_pick_place.py`
+  - `--arm-command {auto,topic,action}`：`topic` = 直接发 JTC topic（mock），
+    `action` = 发 `/inspect/arm_trajectory` 走桥接（真机）；
+  - `auto`（默认）：real → action，sim → topic；启动时打印实际通道。
+- `scripts/r1/r1_bringup.sh`
+  - `INSPECT_ARM_COMMAND` 环境变量；real 默认 action、sim 默认 topic；
+  - action 模式下启动 `arm_action_bridge.py` 并在 cleanup 中回收；
+  - runner 透传 `--arm-command`。
+
+### 三、验证（mock，栈在跑）
+
+- `RMW_IMPLEMENTATION=rmw_cyclonedds_cpp` 下 `ros2 action send_goal`：
+  `Goal successfully reached!` / `SUCCEEDED`（j11 指令值精确到位）。
+- `RosEmbodiment(action_mode="eef_abs", arm_command="action")`：
+  第 0 步目标开始执行、第 1 步 `eef` 已到 `[0.42, 0.28, 1.02, 0.4, 0.2]`，
+  位置误差 0.000；之后稳定保持。
+- ruff / bash -n 通过；插件测试仍 **160 passed**（本任务不涉及插件代码）。
+
+### 四、坑（重要）
+
+1. **桥接/手动节点必须与机器人栈使用同一个 RMW**。`r1_bringup.sh` 在
+   step 3 就 `export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp`，所以它启动的
+   rosbridge / gripper_bridge / arm_action_bridge 都是 CycloneDDS；
+   手动起节点时要一起 export。本次一开始漏了，出现
+   `RTPS_READER_HISTORY Error: Change payload size of '32' bytes is larger
+   than the history payload size of '19' bytes`，action goal 永远不被接受
+   （topic 却看起来正常，因为 RTPS 跨实现的基础 pub/sub 偶尔能通，容易误判）。
+   之前 gripper_driver “挂死” 的 RTPS 报错很可能也是同一根因。
+2. 桥接不等待 goal result：流式单点轨迹以“最新 goal 抢占”语义工作，
+   控制频率由 `RosEmbodiment` 的 `control_hz` 决定。
+3. real 模式 `--skip-eval` 手动跑 runner 时，bridge 已由 bringup 拉起；
+   不要重复启动（同名节点会冲突订阅同一 topic，效果是重复 goal）。
+
+### 五、下一步
+
+1. 换真机前端点清单（提醒用户）：`--mode real`（domain 71）、
+   `--arm-command action`、`/right_arm_controller/follow_joint_trajectory`
+   存在性、`/joint_states_combined` 是否存在、`R1_EEF_LOW/HIGH` 按真机
+   工作空间标定、相机 `/dev/shm/aitu_camera_*` 读权限。
+2. 深度 / `pick_place` 任务兼容（需要 `METRIC_DEPTH` / `CAMERA_CALIBRATION`）。
+
+## 83. Isaac-ROS 全链路：LLM 自主夹取放置成功（方块上纸板 1.000，2026-12-11）
+
+本窗口完成用户目标「关闭 RViz，在 Isaac 里仿真，用 ROS 2 服务，由 LLM 完成任务」的端到端验收。
+架构：Isaac 进程（`run_r1_ros_bridge.py`，物理+相机+oracle，TCP :9550）↔ `isaac_sim_bridge.py`
+（`/joint_states_combined`、`/inspect/joint_states`、JTC 话题、`/inspect/gripper`、oracle 状态 JSON）
+↔ move_group（`/compute_ik`、`/compute_fk`）↔ rosbridge :9090 ↔ `RosEmbodiment(eef_abs)` + `LLMAgentPolicy`。
+
+### 一、根因修复：MoveIt 模型必须与 USD 资产逐关节一致
+
+- cuff URDF 与 Isaac USD 资产的关节平移不同（同姿态 FK 一致但末端差 1.9–8.5 cm）：
+  资产来自另一套 r1_sim URDF。**解决办法**：新 `scripts/r1/gen_isaac_urdf.py` 直接从
+  `plugins/inspect-robots-isaacsim/.../Physics/physics.usda` 生成无网格运动学 URDF
+  （T0·M(q)·inv(T1) 约定；revolute 限位度→弧度；`waist_gyration_joint→j16`、
+  `waist_tilt_joint→j15`；`world_base_joint` 丢弃）。产物 `logs/r1_isaac_ros/r1_isaac_kinematic.urdf`
+  （32 link / 31 joint / 18 movable）。验证：USD FK 对遥测 0.00 mm、MoveIt FK 0.01 mm、IK 往返 0.00 mm。
+- 新 `scripts/r1/isaac_move_group.launch.py`：与 r1_motion 的 move_group.launch.py 相同配置，
+  只把 `robot_description(file_path=生成的URDF)`，SRDF 用 `mappings={"model": "cuff"}`；
+  remap `/joint_states→/joint_states_combined`。`r1_isaac_ros.sh` Step 3 改为先生成再启动。
+- **左指两个 Fixed 关节必须强制 prismatic**（生成器 `FORCED_PRISMATIC`）：`/joint_states_combined`
+  会发布 `l_left_finger_joint`/`l_right_finger_joint`，若模型里是 fixed，MoveIt 全状态
+  `setVariablePositions` 抛异常直接 SIGABRT（`Variable ... is not known to model`）。
+- rosbridge 启动加 `-p default_call_service_timeout:=30.0`：CycloneDDS 下首次服务类型内省
+  >5 s 默认超时会报 `Timeout exceeded while waiting for service response`。
+
+### 二、可达域：卡中心不可达，放置点要选走廊内
+
+- 垂直工具在纸板中心 (0.610, 0.010) 顶到 j9 105° 极限，IK -31 无解；yaw=π/2 全不可行。
+- 安全走廊（本窗口实证）：命令目标保持 **x 0.54–0.61、y −0.18–−0.04**；放置点用
+  **(0.600, −0.045)**（仍在纸板足迹 x 0.558–0.663 / y −0.084–0.084 内）。
+- **执行期 IK 拒绝是致命的**：`RosEmbodiment._solve_ik` 抛 RuntimeError 后 rollout 包成
+  `EmbodimentFault`，整个 trial 以 error 终止（不是可恢复的 tool 错）。所以代理绝不能
+  “探测/标定”式乱动到走廊外（曾以 (0.633, −0.022, 1.082) 探针把 trial 打死）。
+
+### 三、脚本化验证（干净栈，先证明机械可行）
+
+`/tmp/r1_scripted_eef.py` 固定坐标全流程（hover z=1.072 → descend z=1.012 → close 1.0 →
+lift → carry (0.600,−0.045,1.090) → lower 1.015 → open → retreat z=1.080 → 回拉 x=0.56）
+在干净栈上一次通过，最终 oracle：
+`{"success": true, "on_card": true, "grasped": true, "tight": true, "in_pads": true,
+"block": [0.58841, -0.03822, 0.88], "closure": 0.0}`。
+
+### 四、LLM 回合：四次迭代（第 4 次成功）
+
+1. **脏世界问题**：`RosEmbodiment.reset()` 没有 `reset_service` 时**不改变物理世界**
+   （仅打印警告）。第一轮 LLM 跑在脚本化流程已放置的世界上，作废。
+   **结论：每轮 LLM trial 前必须重启整套栈（≈60 s）。**
+2. **DeepSeek 上传卡死**：大请求体（2 幅 640×480 JPEG+提示）偶发 `write operation timed out`
+   （180 s × 3 次重试后 PolicyError）；当时 `curl` 连 TLS 握手都失败，属网络侧故障。
+   另：桌面会话 `NO_PROXY` 含 `[::1]` 会让 httpx 解析出 `Invalid port: ':1]'`，
+   启动前需 `export NO_PROXY="localhost,127.0.0.1,::1"`。
+3. **closure 语义误导**：夹爪碰到方块侧面时读回 ~0.48（`in_pads=true` 同现），空夹满闭是 1.0。
+   第 2 轮代理把 0.48 当“空夹”，且抬升时把 **gripper 指令降到读回值 0.48** → 丢块，
+   step 870 give_up，score 0。正确做法：下降停稳→close 指令保持 1→抬升全程保持 1，
+   **唯一判据是方块随爪升起**（脚本化成功回合即如此）。
+4. **致命 IK**：第 3 轮代理为“标定腕图像素轴”做 +x/+y 探针，命中走廊外 (0.633, −0.022)
+   → EmbodimentFault 终止 trial。
+5. **第 4 轮成功**（干净栈、更新 notes 后）：`block_on_card: 1.000`，
+   **17 次 LLM 调用、538/900 步、约 3 分钟**；终态 oracle：
+   `{"success": true, "on_card": true, "grasped": true, "tight": true, "in_pads": true,
+   "block": [0.58038, -0.04972, 0.88], "closure": 0.0}`（爪已张开在方块上方）。
+   代理自述要点：控制器稳态**短 6–14 mm**（x 偏 ~+7 mm、z 偏 ~+13 mm 补偿）；
+   开局从非垂直姿态要先分步旋转再平移；腕相机与工具轴有像素偏移，**信 state[eef] 不信图像偏移**。
+   记录：`logs/r1_isaac_ros/llm_eval.out`、`logs/r1_pick_place/wire/20261211_101135_9cd58fc1/`。
+
+### 五、eval notes 更新（`scripts/r1/r1_pick_place.py` → `R1_ROS_EVAL_NOTES`）
+
+新增两段（均来自本窗口实测）：
+- **GRASP FACTS**：下降停稳后再 close；lift/carry 期间 gripper 指令保持 1，不得设成读回值；
+  ~0.48 读回不是夹住证据（空夹满闭读回 1.0），判据是方块随爪升起；
+  失败后用 state[eef] 与方块固定坐标差做 5–10 mm 修正重试（别用腕图推轴）。
+- **AIM CORRIDOR**：命令 x 0.54–0.61、y −0.18–−0.04；x>0.615 或 y>−0.035 会触发
+  j9 极限 IK 拒绝，而执行期拒绝会终止整个 trial；禁止探测/标定式移动。
+
+### 六、坑（进程与运维）
+
+1. 栈脚本用 `setsid nohup ./scripts/r1/r1_isaac_ros.sh --skip-eval > logs/r1_isaac_ros/stack.out 2>&1 &`；
+   就绪信号是 stdout 出现 `skip-eval: 全套栈运行中`（Isaac≈11 s、IK/rosbridge≈1 s）。
+2. **kill 必须按 setsid 进程组**：组号 = 脚本自身 PID（`pgrep -f "^bash ./scripts/r1/r1_isaac_ros.sh"`），
+   不是工具外壳打印的 `$!`；`ros2 launch` 组死后 move_group 可能成为孤儿，需补杀它的组
+   （`ps -eo pid,pgid` 看 PGID）。
+3. `.env` 是 `export KEY=...` 行，不能 `env $(grep|xargs)`；用
+   `bash -c 'set -a; . ./.env; set +a; exec .venv/bin/python ...'`。
+4. 停栈后清 `/dev/shm/aitu_camera_isaac_{right,breast}`（Kit 接管信号时 Python finally 不可靠）。
+5. `ros2 service list` 出现 `/compute_ik` 才代表 move_group 可用；SIGABRT 时先查
+   `/joint_states_combined` 里的关节名是否都在模型里（fixed 关节陷阱，见上）。
+
+### 七、本窗口文件
+
+- 新增：`scripts/r1/gen_isaac_urdf.py`、`scripts/r1/isaac_move_group.launch.py`、
+  `scripts/r1/shm_camera_recorder.py`
+- 修改：`scripts/r1/r1_isaac_ros.sh`（Step 3 生成 URDF + launch；rosbridge 超时参数；
+  默认开相机录像 `--no-record/--record-fps/--record-dir`）、
+  `scripts/r1/r1_pick_place.py`（`R1_ROS_EVAL_NOTES` 增补两段）
+- 诊断/验证脚本（/tmp，非仓库）：`r1_usd_fk.py`、`r1_fk_parity.py`、`r1_ik_diag.py`、
+  `r1_ik_grid.py`、`r1_scripted_eef.py`、`r1_finish_place.py`、`r1_grasp_check.py`
+
+### 八、相机录像（方案1，2026-12-11 晚补）
+
+栈启动时默认开一路 shm 相机录制器，把 LLM 回合全程落成 mp4：
+
+- 新增 `scripts/r1/shm_camera_recorder.py`：mmap 两路 `/dev/shm/aitu_camera_isaac_{right,breast}`
+  （AITUIMG2，复用 `inspect_robots_ros._shm_image.SharedImageReader`），按固定 fps 取最新帧，
+  raw rgb24 管道给每路一个 ffmpeg（libx264/veryfast/crf23/yuv420p）。SIGTERM 时关 stdin，
+  ffmpeg 收尾写 moov，mp4 可播。
+- `r1_isaac_ros.sh`：默认 `RECORD=true`、fps=10，输出
+  `logs/r1_isaac_ros/video/<ts>/{right_rgb,breast_rgb}.mp4`（脚本停止时打印“录像已保存”清单）；
+  `--no-record` 关，`--record-fps N` / `--record-dir PATH` 或 env `R1_ISAAC_RECORD_FPS/DIR` 调整；
+  ffmpeg 优先 `/usr/bin/ffmpeg`（anaconda 的 4.3 无 libx264），缺失则 WARN 并自动关录像。
+- 已验证：5 s 试录 50 帧；完整 LLM 成功回合 3239 帧/323.9 s（h264 640x480@10，约 1.3–1.9 MB）。
+  注意运行中 mp4 可能停在 ftyp 头（48 B）：ffmpeg 输出缓冲未 flush，属正常；正常停栈
+  （SIGTERM/Ctrl+C）后才写 moov，`kill -9` 会留下不可播文件。
+- 本轮录到成功回合：wire `logs/r1_pick_place/wire/20261211_103944_adcf36ef`、
+  video `logs/r1_isaac_ros/video/20261211_183944/`（block_on_card 1.000，20 calls，513 steps；
+  终态 `{"success":true,"on_card":true,"grasped":true,"tight":true,"in_pads":true,"closure":0.0}`）。
+  另一次同晚运行（wire `20261211_102822_b0fedbd1`）在 step 82 因 DeepSeek 上传 3 次超时
+  `PolicyError` 中止，video 同样保留在 `video/20261211_182821/`。
+
+### 九、当前状态与下一步
+
+- 栈已停止、端口空闲、GPU 已释放；所有日志保留在 `logs/r1_isaac_ros/`。
+- 重跑一条命令：`./scripts/r1/r1_isaac_ros.sh`（默认 policy=agent、deepseek-flash、
+  grader=isaac-status、50 次 LLM 预算、开录像）；`--skip-eval` 只起栈。
+- 待办建议：LLM 成功率目前 2/3（丢块 1 次、网络超时 1 次），可复跑统计；若需多 trial
+  连续评测，给 `isaac_sim_bridge` 或 Isaac 进程加 reset 服务（当前只能重启栈）；真机前需
+  按实际工作空间重标 AIM CORRIDOR 与放置点。DeepSeek 大请求上传偶发超时（约 180 s×3
+  后中止），遇到时重跑即可，属网络外因。

@@ -10,12 +10,14 @@ import warnings
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from io import BytesIO
+from pathlib import Path
 from typing import Any, cast
 
 import numpy as np
 import pytest
 from _stub_server import StubRosbridgeServer
 from PIL import Image
+from test_shm_image import _write_shm_image
 
 from inspect_robots import (
     Action,
@@ -931,6 +933,19 @@ def test_scalar_coerced_one_dof_bounds_are_accepted() -> None:
             {"cameras": "wrist:/a:640x480,wrist:/b:320x240"},
             "duplicate name",
         ),
+        ({"shm_cameras": ","}, "parsed to no cameras"),
+        ({"shm_cameras": "right=/a:640x480"}, "name:camera_id:WxH"),
+        ({"shm_cameras": "right:/a:640by480"}, "must be WxH"),
+        ({"shm_cameras": {"right": ("a", 480)}}, "must map to"),
+        ({"shm_cameras": {"right-cam": ("a", 480, 640)}}, "valid identifier"),
+        ({"shm_cameras": {"right": ("", 480, 640)}}, "camera_id must be a non-empty string"),
+        ({"shm_cameras": {"right": ("a", 0, 640)}}, "positive integers"),
+        ({"shm_cameras": "right:a:640x480,right:b:320x240"}, "duplicate name"),
+        (
+            {"cameras": "wrist:/cam:640x480", "shm_cameras": "wrist:a:640x480"},
+            "appear in both cameras and shm_cameras",
+        ),
+        ({"shm_cameras": "right:a:640x480", "ros_version": 1}, "requires ROS 2"),
     ],
 )
 def test_factory_validation_errors_are_actionable(kwargs: dict[str, Any], match: str) -> None:
@@ -1701,4 +1716,133 @@ def test_rosbridge_end_to_end_step_publishes_and_threads_instruction(
         if operation.get("topic") == "/arm/command"
     ][-1]
     assert command["msg"]["points"][0]["positions"] == [0.4, 0.5]
+    embodiment.close()
+
+
+def _eef_embodiment(**kwargs: Any) -> RosEmbodiment:
+    defaults: dict[str, Any] = {
+        "joints": ("j8", "j9"),
+        "command_topic": "/arm/command",
+        "action_low": (-3.0, -3.0),
+        "action_high": (3.0, 3.0),
+        "gripper_topic": "/gripper",
+        "gripper_joint": "gripper",
+        "gripper_low": 0.0,
+        "gripper_high": 1.0,
+        "action_mode": "eef_abs",
+        "ik_group": "right_arm",
+        "ik_link": "r_gripper_base_link",
+        "ik_frame": "robot_base_link",
+        "ik_seed_topic": "/joint_states_combined",
+        "obs_timeout_s": 1.0,
+    }
+    defaults.update(kwargs)
+    return RosEmbodiment(**defaults)
+
+
+def test_eef_abs_space_mirrors_the_isaac_r1_layout() -> None:
+    info = _eef_embodiment().info
+    assert info.action_space.shape == (6,)
+    semantics = info.action_space.semantics
+    assert semantics is not None
+    assert semantics.control_mode == "eef_abs_pose"
+    assert semantics.rotation_repr == "yaw_pitch"
+    assert semantics.gripper == "binary"
+    assert semantics.dim_labels == ("x", "y", "z", "yaw", "pitch", "gripper")
+    assert semantics.max_step is not None and len(semantics.max_step) == 6
+    np.testing.assert_array_equal(info.action_space.low, [0.15, -0.45, 0.850, -1.75, -2.2, 0.0])
+    np.testing.assert_array_equal(info.action_space.high, [0.75, 0.45, 1.400, 1.75, 2.2, 1.0])
+    state_spec = info.observation_space.state
+    assert state_spec is not None
+    fields = {field.key: field for field in state_spec.fields}
+    assert fields["eef"].shape == (6,)
+    assert "gripper" in fields
+    assert "joint_pos" not in fields
+    assert {"cartesian_control", "eef_pose_feedback"} <= info.capabilities
+
+
+def test_eef_abs_requires_ik_identity_and_hides_eef_pose_topic() -> None:
+    with pytest.raises(ValueError, match="requires"):
+        _eef_embodiment(ik_link=None)
+    with pytest.raises(ValueError, match="eef_pose_topic"):
+        _eef_embodiment(eef_pose_topic="/eef")
+    with pytest.raises(ValueError, match="ROS 2"):
+        _eef_embodiment(ros_version=1)
+    with pytest.raises(ValueError, match="5 bounds"):
+        _eef_embodiment(eef_low="0.1,0.2")
+
+
+def test_grasp_quaternion_round_trips_yaw_and_pitch() -> None:
+    from inspect_robots_ros.embodiment import _grasp_quat_xyzw, _quat_yaw_pitch_xyzw
+
+    for yaw, pitch in ((0.0, 0.0), (0.3, -0.4), (-1.2, 0.9), (1.7, 0.0)):
+        quat = _grasp_quat_xyzw(yaw, pitch)
+        recovered_yaw, recovered_pitch = _quat_yaw_pitch_xyzw(quat)
+        assert recovered_pitch == pytest.approx(pitch, abs=1e-9)
+        assert math.remainder(recovered_yaw - yaw, 2.0 * math.pi) == pytest.approx(0.0, abs=1e-9)
+
+
+def test_shm_cameras_extend_observation_space_and_rgb_capability(tmp_path: Path) -> None:
+    embodiment = _eef_embodiment(
+        cameras={"wrist": ("/camera/compressed", 480, 640)},
+        shm_cameras="right_rgb:right:4x2",
+        shm_dir=str(tmp_path),
+    )
+    cameras = {
+        camera.name: (camera.height, camera.width)
+        for camera in embodiment.info.observation_space.cameras
+    }
+    assert cameras == {"wrist": (480, 640), "right_rgb": (2, 4)}
+    assert "rgb" in embodiment.info.capabilities
+    embodiment.close()
+
+
+def test_shm_camera_observation_reads_the_shared_buffer(tmp_path: Path) -> None:
+    frame = _write_shm_image(tmp_path, "right", 4, 2, sequence=3, capture_time_ns=99)
+    embodiment, _client, _clock = _ready_embodiment(
+        shm_cameras="right_rgb:right:4x2", shm_dir=str(tmp_path)
+    )
+    observation = embodiment._assemble_observation()
+    np.testing.assert_array_equal(observation.images["right_rgb"], frame)
+    assert observation.images["right_rgb"].dtype == np.uint8
+    assert set(observation.image_times) == {"right_rgb"}
+    embodiment.close()
+
+
+def test_shm_camera_stale_frame_raises_after_staleness(tmp_path: Path) -> None:
+    _write_shm_image(tmp_path, "right", 4, 2, sequence=1, capture_time_ns=1_000)
+    clock = _FakeClock(now=10.0)
+    embodiment, client, _clock = _ready_embodiment(
+        clock=clock, shm_cameras="right_rgb:right:4x2", shm_dir=str(tmp_path), staleness_s=1.0
+    )
+    embodiment._assemble_observation()
+    clock.advance(1.5)
+    client.put(embodiment.joint_states_topic, client.samples[embodiment.joint_states_topic].msg)
+    with pytest.raises(TimeoutError, match=r"shm camera 'right_rgb'.*staleness_s=1"):
+        embodiment._assemble_observation()
+    embodiment.close()
+
+
+def test_shm_camera_frame_updates_reset_staleness(tmp_path: Path) -> None:
+    _write_shm_image(tmp_path, "right", 4, 2, sequence=1, capture_time_ns=1_000)
+    clock = _FakeClock(now=10.0)
+    embodiment, client, _clock = _ready_embodiment(
+        clock=clock, shm_cameras="right_rgb:right:4x2", shm_dir=str(tmp_path), staleness_s=1.0
+    )
+    embodiment._assemble_observation()
+    clock.advance(5.0)
+    client.put(embodiment.joint_states_topic, client.samples[embodiment.joint_states_topic].msg)
+    _write_shm_image(tmp_path, "right", 4, 2, sequence=2, capture_time_ns=2_000)
+    observation = embodiment._assemble_observation()
+    assert observation.image_times["right_rgb"] == 15.0
+    embodiment.close()
+
+
+def test_shm_camera_resolution_mismatch_names_configured_and_actual(tmp_path: Path) -> None:
+    _write_shm_image(tmp_path, "right", 4, 2, sequence=1)
+    embodiment, _client, _clock = _ready_embodiment(
+        shm_cameras="right_rgb:right:8x4", shm_dir=str(tmp_path)
+    )
+    with pytest.raises(ValueError, match=r"declared resolution 8x4 but frame is 4x2"):
+        embodiment._assemble_observation()
     embodiment.close()

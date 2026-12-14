@@ -32,23 +32,48 @@ from inspect_robots import (
     StateSpec,
     StepResult,
 )
-from inspect_robots.embodiment import RESETTABLE, SELF_PACED
+from inspect_robots.embodiment import (
+    CARTESIAN_CONTROL,
+    EEF_POSE_FEEDBACK,
+    RESETTABLE,
+    RGB,
+    SELF_PACED,
+)
 from inspect_robots.spaces import CANONICAL_STATE_UNITS
 from inspect_robots_ros._client import RosbridgeClient, TopicSample
 from inspect_robots_ros._msgs import (
     MessageKind,
+    build_compute_fk,
     build_float64_multi_array,
+    build_get_position_ik,
     build_gripper_command,
     build_joint_trajectory,
     message_type,
     parse_compressed_image,
+    parse_compute_fk,
+    parse_ik_solution,
     parse_joint_state,
+    parse_joint_state_arrays,
+    parse_moveit_error_code,
     parse_pose_stamped,
 )
+from inspect_robots_ros._shm_image import CameraFrame, SharedImageReader
 
 _PREFLIGHT_SUBSCRIPTION_ID = "inspect-robots-preflight-joint-states"
 _JOINT_SUBSCRIPTION_ID = "inspect-robots-joint-states"
 _EEF_SUBSCRIPTION_ID = "inspect-robots-eef-pose"
+_IK_SEED_SUBSCRIPTION_ID = "inspect-robots-ik-seed"
+
+_MOVEIT_SUCCESS = 1
+
+# eef_abs mode mirrors the Isaac R1 runner so one policy drives both backends:
+# the workspace box is in the robot-base frame, yaw rotates about +z and pitch
+# about +y on top of a fixed top-down grasp pose, and the per-step caps are the
+# ones that keep a real controller's tracking lag from prying the block loose.
+_EEF_TOP_DOWN_QUAT_XYZW = (1.0, 0.0, 0.0, 0.0)
+_EEF_MAX_STEP = (0.003, 0.003, 0.002, 0.0125, 0.05, 0.0125)
+_DEFAULT_EEF_LOW = (0.15, -0.45, 0.850, -1.75, -2.2)
+_DEFAULT_EEF_HIGH = (0.75, 0.45, 1.400, 1.75, 2.2)
 
 
 @dataclass(frozen=True)
@@ -58,9 +83,17 @@ class _CameraConfig:
     width: int
 
 
+@dataclass(frozen=True)
+class _ShmCameraConfig:
+    camera_id: str
+    height: int
+    width: int
+
+
 NumericList = str | int | float | Sequence[float]
 JointList = str | Sequence[str]
 CameraMap = Mapping[str, tuple[str, int, int]]
+ShmCameraMap = Mapping[str, tuple[str, int, int]]
 
 
 def _parse_joints(value: JointList | None) -> tuple[str, ...]:
@@ -158,6 +191,116 @@ def _validate_camera(name: str, topic: Any, height: Any, width: Any) -> _CameraC
     return _CameraConfig(topic=topic, height=height, width=width)
 
 
+def _parse_shm_cameras(value: ShmCameraMap | str | None) -> dict[str, _ShmCameraConfig]:
+    """Parse ``name:camera_id:WxH`` entries for the R1 shared-memory transport."""
+    if value is None:
+        return {}
+    cameras: dict[str, _ShmCameraConfig] = {}
+    if isinstance(value, str):
+        for raw_entry in value.split(","):
+            entry = raw_entry.strip()
+            if not entry:
+                continue
+            parts = entry.split(":")
+            if len(parts) != 3:
+                raise ValueError(
+                    f"shm_cameras entry {entry!r} must be name:camera_id:WxH, "
+                    "for example right_rgb:right:640x480"
+                )
+            name, camera_id, resolution = (part.strip() for part in parts)
+            width, height = _parse_resolution(name, resolution)
+            cameras[name] = _validate_shm_camera(cameras, name, camera_id, height, width)
+        if value.strip() and not cameras:
+            raise ValueError(f"shm_cameras string form parsed to no cameras: {value!r}")
+        return cameras
+
+    for name, config in value.items():
+        if not isinstance(config, Sequence) or isinstance(config, str) or len(config) != 3:
+            raise ValueError(
+                f"shm camera {name!r} must map to (camera_id, height, width), got {config!r}"
+            )
+        camera_id, height, width = config
+        cameras[name] = _validate_shm_camera(cameras, name, camera_id, height, width)
+    return cameras
+
+
+def _parse_resolution(name: str, resolution: str) -> tuple[int, int]:
+    width_text, separator, height_text = resolution.lower().partition("x")
+    if not separator:
+        raise ValueError(
+            f"camera {name!r} resolution {resolution!r} must be WxH, for example 640x480"
+        )
+    try:
+        return int(width_text), int(height_text)
+    except ValueError as exc:
+        raise ValueError(
+            f"camera {name!r} resolution {resolution!r} must contain integer width and height"
+        ) from exc
+
+
+def _validate_shm_camera(
+    cameras: Mapping[str, _ShmCameraConfig],
+    name: str,
+    camera_id: Any,
+    height: Any,
+    width: Any,
+) -> _ShmCameraConfig:
+    if not name.isidentifier():
+        raise ValueError(f"camera name {name!r} must be a valid identifier")
+    if name in cameras:
+        raise ValueError(f"shm_cameras contains duplicate name {name!r}")
+    if not isinstance(camera_id, str) or not camera_id.strip():
+        raise ValueError(f"camera {name!r} camera_id must be a non-empty string")
+    if not isinstance(height, int) or not isinstance(width, int) or height < 1 or width < 1:
+        raise ValueError(
+            f"camera {name!r} height and width must be positive integers, "
+            f"got height={height!r}, width={width!r}"
+        )
+    return _ShmCameraConfig(camera_id=camera_id.strip(), height=height, width=width)
+
+
+def _quat_mul_xyzw(a: Sequence[float], b: Sequence[float]) -> tuple[float, float, float, float]:
+    """Hamilton product ``a ⊗ b`` in (x, y, z, w) order (apply b first, then a)."""
+    ax, ay, az, aw = (float(value) for value in a)
+    bx, by, bz, bw = (float(value) for value in b)
+    return (
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    )
+
+
+def _grasp_quat_xyzw(yaw: float, pitch: float) -> tuple[float, float, float, float]:
+    """Compose the eef_abs orientation as ``Ry(pitch) ⊗ Rz(yaw) ⊗ top-down``."""
+    yaw_half = 0.5 * float(yaw)
+    pitch_half = 0.5 * float(pitch)
+    yaw_quat = (0.0, 0.0, math.sin(yaw_half), math.cos(yaw_half))
+    pitch_quat = (0.0, math.sin(pitch_half), 0.0, math.cos(pitch_half))
+    return _quat_mul_xyzw(pitch_quat, _quat_mul_xyzw(yaw_quat, _EEF_TOP_DOWN_QUAT_XYZW))
+
+
+def _quat_yaw_pitch_xyzw(quat: Sequence[float]) -> tuple[float, float]:
+    """Recover ``(yaw, pitch)`` from a measured quat of the ``Ry(p) ⊗ Rz(y)`` form."""
+    x, y, z, w = (float(value) for value in quat)
+    # Hand +z axis after the rotation: tilt toward world -x gives the pitch.
+    z_axis = (
+        2 * (x * z + w * y),
+        2 * (y * z - w * x),
+        1 - 2 * (x * x + y * y),
+    )
+    pitch = math.atan2(-z_axis[0], -z_axis[2])
+    # Hand +y axis, de-rotated by that pitch, gives the yaw.
+    y_axis = (
+        2 * (x * y - w * z),
+        1 - 2 * (x * x + z * z),
+        2 * (y * z + w * x),
+    )
+    cos_p, sin_p = math.cos(pitch), math.sin(pitch)
+    vx = cos_p * y_axis[0] - sin_p * y_axis[2]
+    return math.atan2(vx, -y_axis[1]), pitch
+
+
 class RosEmbodiment(EmbodimentBase):
     """Drive a joint-position ROS arm through a rosbridge websocket connection."""
 
@@ -179,7 +322,19 @@ class RosEmbodiment(EmbodimentBase):
         gripper_high: float | None = None,
         gripper_closed_at: str = "low",
         eef_pose_topic: str | None = None,
+        action_mode: str = "joint_pos",
+        ik_service: str = "/compute_ik",
+        fk_service: str = "/compute_fk",
+        ik_group: str | None = None,
+        ik_link: str | None = None,
+        ik_frame: str | None = None,
+        ik_seed_topic: str | None = None,
+        ik_timeout_s: float = 0.5,
+        eef_low: NumericList | None = None,
+        eef_high: NumericList | None = None,
         cameras: CameraMap | str | None = None,
+        shm_cameras: ShmCameraMap | str | None = None,
+        shm_dir: str = "/dev/shm",
         control_hz: float = 10.0,
         fresh_obs_timeout_s: float | None = None,
         camera_throttle_ms: int | float | None = None,
@@ -196,6 +351,10 @@ class RosEmbodiment(EmbodimentBase):
     ) -> None:
         if ros_version not in (1, 2):
             raise ValueError(f"ros_version must be 1 or 2, got {ros_version!r}")
+        if action_mode not in ("joint_pos", "eef_abs"):
+            raise ValueError(f"action_mode must be 'joint_pos' or 'eef_abs', got {action_mode!r}")
+        if action_mode == "eef_abs" and ros_version != 2:
+            raise ValueError("action_mode='eef_abs' requires ROS 2 (MoveIt 2 IK/FK)")
         if command_type not in ("joint_trajectory", "float64_multi_array"):
             raise ValueError(
                 "command_type must be 'joint_trajectory' or 'float64_multi_array', "
@@ -264,8 +423,78 @@ class RosEmbodiment(EmbodimentBase):
             )
 
         parsed_cameras = _parse_cameras(cameras)
-        action_dim = len(parsed_joints) + (1 if gripper_topic is not None else 0)
-        if action_dim == 7 and eef_pose_topic is not None:
+        parsed_shm_cameras = _parse_shm_cameras(shm_cameras)
+        if parsed_shm_cameras and ros_version != 2:
+            raise ValueError("shm_cameras requires ROS 2 (r1 camera_driver transport)")
+        overlap = sorted(set(parsed_cameras) & set(parsed_shm_cameras))
+        if overlap:
+            raise ValueError(f"camera names appear in both cameras and shm_cameras: {overlap}")
+        eef_mode = action_mode == "eef_abs"
+        if eef_mode:
+            missing = [
+                name
+                for name, value in (
+                    ("ik_group", ik_group),
+                    ("ik_link", ik_link),
+                    ("ik_frame", ik_frame),
+                    ("ik_seed_topic", ik_seed_topic),
+                )
+                if not value
+            ]
+            if missing:
+                raise ValueError(
+                    f"action_mode='eef_abs' requires {missing}; these name the MoveIt "
+                    "IK group/link, the pose frame, and the full joint-state seed topic"
+                )
+            if eef_pose_topic is not None:
+                raise ValueError(
+                    "eef_pose_topic may not be combined with action_mode='eef_abs'; the "
+                    "end-effector pose is read back from MoveIt FK"
+                )
+            parsed_eef_low = (
+                tuple(_DEFAULT_EEF_LOW)
+                if eef_low is None
+                else _parse_numeric_list(eef_low, "eef_low")
+            )
+            parsed_eef_high = (
+                tuple(_DEFAULT_EEF_HIGH)
+                if eef_high is None
+                else _parse_numeric_list(eef_high, "eef_high")
+            )
+            for arg, bounds in (("eef_low", parsed_eef_low), ("eef_high", parsed_eef_high)):
+                if len(bounds) != 5:
+                    raise ValueError(
+                        f"{arg} needs 5 bounds (x, y, z, yaw, pitch), got {len(bounds)}"
+                    )
+                if not all(math.isfinite(bound) for bound in bounds):
+                    raise ValueError(f"{arg} bounds must all be finite, got {bounds!r}")
+            if any(low > high for low, high in zip(parsed_eef_low, parsed_eef_high, strict=True)):
+                raise ValueError("eef_low must be elementwise <= eef_high")
+            if not math.isfinite(ik_timeout_s) or ik_timeout_s <= 0:
+                raise ValueError(f"ik_timeout_s must be positive and finite, got {ik_timeout_s!r}")
+            gripper_dims = 1 if gripper_topic is not None else 0
+            action_dim = 5 + gripper_dims
+            low_array = np.asarray(
+                [*parsed_eef_low, *([gripper_low] if gripper_dims else [])], dtype=np.float64
+            )
+            high_array = np.asarray(
+                [*parsed_eef_high, *([gripper_high] if gripper_dims else [])], dtype=np.float64
+            )
+            labels = ("x", "y", "z", "yaw", "pitch") + (("gripper",) if gripper_dims else ())
+            state_fields = [StateField("eef", (action_dim,), CANONICAL_STATE_UNITS["eef_pos"])]
+            if gripper_topic is not None:
+                state_fields.append(StateField("gripper", (1,), CANONICAL_STATE_UNITS["gripper"]))
+            semantics = ActionSemantics(
+                control_mode="eef_abs_pose",
+                rotation_repr="yaw_pitch",
+                gripper="binary" if gripper_topic is not None else "none",
+                frame="base",
+                dim_labels=labels,
+                max_step=_EEF_MAX_STEP[:action_dim],
+            )
+        else:
+            action_dim = len(parsed_joints) + (1 if gripper_topic is not None else 0)
+        if not eef_mode and action_dim == 7 and eef_pose_topic is not None:
             raise ValueError(
                 "omit eef_pose_topic on a 7-dim action space until core supports "
                 "key-priority reference matching"
@@ -298,46 +527,56 @@ class RosEmbodiment(EmbodimentBase):
         if staleness_s < 0 or not math.isfinite(staleness_s):
             raise ValueError(f"staleness_s must be finite and >= 0, got {staleness_s!r}")
 
-        low_array = np.asarray(parsed_low, dtype=np.float64)
-        high_array = np.asarray(parsed_high, dtype=np.float64)
-        labels = parsed_joints
-        state_fields = [
-            StateField(
-                key="joint_pos",
-                shape=(action_dim,),
-                unit=CANONICAL_STATE_UNITS["joint_pos"],
+        if not eef_mode:
+            low_array = np.asarray(parsed_low, dtype=np.float64)
+            high_array = np.asarray(parsed_high, dtype=np.float64)
+            labels = parsed_joints
+            state_fields = [
+                StateField(
+                    key="joint_pos",
+                    shape=(action_dim,),
+                    unit=CANONICAL_STATE_UNITS["joint_pos"],
+                )
+            ]
+            if gripper_topic is not None:
+                assert gripper_low is not None and gripper_high is not None
+                low_array = np.concatenate((low_array, np.asarray([gripper_low])))
+                high_array = np.concatenate((high_array, np.asarray([gripper_high])))
+                labels = (*parsed_joints, "gripper")
+                state_fields.append(StateField("gripper", (1,), CANONICAL_STATE_UNITS["gripper"]))
+            if eef_pose_topic is not None:
+                state_fields.append(StateField("eef_pose", (7,), CANONICAL_STATE_UNITS["eef_pose"]))
+            semantics = ActionSemantics(
+                control_mode="joint_pos",
+                rotation_repr="none",
+                gripper="continuous" if gripper_topic is not None else "none",
+                frame="base",
+                dim_labels=labels,
             )
-        ]
-        if gripper_topic is not None:
-            assert gripper_low is not None and gripper_high is not None
-            low_array = np.concatenate((low_array, np.asarray([gripper_low])))
-            high_array = np.concatenate((high_array, np.asarray([gripper_high])))
-            labels = (*parsed_joints, "gripper")
-            state_fields.append(StateField("gripper", (1,), CANONICAL_STATE_UNITS["gripper"]))
-        if eef_pose_topic is not None:
-            state_fields.append(StateField("eef_pose", (7,), CANONICAL_STATE_UNITS["eef_pose"]))
 
         capabilities = {SELF_PACED}
         if reset_service is not None:
             capabilities.add(RESETTABLE)
+        if eef_mode:
+            capabilities.update((CARTESIAN_CONTROL, EEF_POSE_FEEDBACK))
+            if parsed_cameras or parsed_shm_cameras:
+                capabilities.add(RGB)
         self.info = EmbodimentInfo(
             name=name,
             action_space=Box(
                 shape=(action_dim,),
                 low=low_array,
                 high=high_array,
-                semantics=ActionSemantics(
-                    control_mode="joint_pos",
-                    rotation_repr="none",
-                    gripper="continuous" if gripper_topic is not None else "none",
-                    frame="base",
-                    dim_labels=labels,
-                ),
+                semantics=semantics,
             ),
             observation_space=ObservationSpace(
                 cameras=tuple(
                     CameraSpec(camera_name, config.height, config.width)
                     for camera_name, config in parsed_cameras.items()
+                )
+                + tuple(
+                    CameraSpec(camera_name, config.height, config.width)
+                    for camera_name, config in parsed_shm_cameras.items()
                 ),
                 state=StateSpec(fields=tuple(state_fields)),
             ),
@@ -361,7 +600,17 @@ class RosEmbodiment(EmbodimentBase):
         self.gripper_high = gripper_high
         self.gripper_closed_at = gripper_closed_at
         self.eef_pose_topic = eef_pose_topic
+        self.action_mode = action_mode
+        self.ik_service = ik_service
+        self.fk_service = fk_service
+        self.ik_group = ik_group
+        self.ik_link = ik_link
+        self.ik_frame = ik_frame
+        self.ik_seed_topic = ik_seed_topic
+        self.ik_timeout_s = ik_timeout_s
         self.cameras = parsed_cameras
+        self.shm_cameras = parsed_shm_cameras
+        self.shm_dir = shm_dir
         self.control_hz = control_hz
         self.fresh_obs_timeout_s = resolved_fresh_timeout
         self.camera_throttle_ms = resolved_camera_throttle
@@ -384,6 +633,13 @@ class RosEmbodiment(EmbodimentBase):
         self._reset_count = 0
         self._warned_no_physical_reset = False
         self._validated_cameras: set[str] = set()
+        # Readers open their shared-memory file lazily on first read; tracking
+        # the last capture time catches a camera_driver that stopped publishing.
+        self._shm_readers = {
+            camera_name: SharedImageReader(config.camera_id, directory=shm_dir)
+            for camera_name, config in parsed_shm_cameras.items()
+        }
+        self._shm_last_capture: dict[str, tuple[int, float]] = {}
 
     def reset(self, scene: Scene, *, seed: int | None = None) -> Observation:
         """Connect lazily, perform the configured reset path, and return fresh state."""
@@ -429,7 +685,7 @@ class RosEmbodiment(EmbodimentBase):
             if remaining > 0:
                 self._sleep(remaining)
 
-        arm = data[: len(self.joints)]
+        arm = self._solve_ik(data) if self.action_mode == "eef_abs" else data[: len(self.joints)]
         seq_at_publish = self._client.sequence(self.joint_states_topic)
         publish_time = self._clock()
         if self.command_type == "joint_trajectory":
@@ -468,9 +724,66 @@ class RosEmbodiment(EmbodimentBase):
             truncated=False,
         )
 
+    def _ik_seed(self) -> tuple[tuple[str, ...], tuple[float, ...]]:
+        """Return the latest whole-robot joint state used to seed MoveIt."""
+        assert self.ik_seed_topic is not None
+        sample = self._client.latest(self.ik_seed_topic)
+        if sample is None:
+            raise RuntimeError(f"no joint state on IK seed topic {self.ik_seed_topic!r}")
+        self._check_staleness(self.ik_seed_topic, sample, self._clock())
+        return parse_joint_state_arrays(sample.msg)
+
+    def _solve_ik(self, data: np.ndarray) -> np.ndarray:
+        """Resolve an ``[x, y, z, yaw, pitch, ...]`` target into arm joint positions."""
+        assert self.ik_group is not None and self.ik_link is not None
+        assert self.ik_frame is not None
+        names, positions = self._ik_seed()
+        quat = _grasp_quat_xyzw(data[3], data[4])
+        request = build_get_position_ik(
+            names,
+            positions,
+            group=self.ik_group,
+            link=self.ik_link,
+            frame_id=self.ik_frame,
+            position=tuple(float(value) for value in data[:3]),
+            orientation_xyzw=quat,
+            timeout_s=self.ik_timeout_s,
+            ros_version=self.ros_version,
+        )
+        response = self._client.call_service(self.ik_service, request)
+        values = cast(dict[str, Any], response.values)
+        code = parse_moveit_error_code(values)
+        if code != _MOVEIT_SUCCESS:
+            raise RuntimeError(
+                f"IK failed for target ({data[0]:.3f}, {data[1]:.3f}, {data[2]:.3f}, "
+                f"yaw={data[3]:.3f}, pitch={data[4]:.3f}) with error_code={code}; "
+                "choose a reachable target"
+            )
+        return parse_ik_solution(values, self.joints)
+
+    def _query_eef_pose(self) -> np.ndarray:
+        """Read the commanded link pose through MoveIt FK as ``[x, y, z, qw, qx, qy, qz]``."""
+        assert self.ik_link is not None and self.ik_frame is not None
+        names, positions = self._ik_seed()
+        request = build_compute_fk(
+            names,
+            positions,
+            link=self.ik_link,
+            frame_id=self.ik_frame,
+            ros_version=self.ros_version,
+        )
+        response = self._client.call_service(self.fk_service, request)
+        values = cast(dict[str, Any], response.values)
+        code = parse_moveit_error_code(values)
+        if code != _MOVEIT_SUCCESS:
+            raise RuntimeError(f"FK failed for {self.ik_link!r} with error_code={code}")
+        return parse_compute_fk(values)
+
     def close(self) -> None:
-        """Release rosbridge subscriptions, advertisements, socket, and receiver thread."""
+        """Release rosbridge resources and shared-image mappings."""
         self._client.close()
+        for reader in self._shm_readers.values():
+            reader.close()
 
     def __enter__(self) -> RosEmbodiment:
         return self
@@ -514,6 +827,15 @@ class RosEmbodiment(EmbodimentBase):
                 throttle_rate=self._state_throttle_ms,
                 queue_length=1,
             )
+        if self.action_mode == "eef_abs":
+            assert self.ik_seed_topic is not None
+            self._client.subscribe(
+                self.ik_seed_topic,
+                subscription_id=_IK_SEED_SUBSCRIPTION_ID,
+                message_type=message_type("joint_state", self.ros_version),
+                throttle_rate=self._state_throttle_ms,
+                queue_length=1,
+            )
         for camera_name, camera in self.cameras.items():
             self._client.subscribe(
                 camera.topic,
@@ -527,6 +849,7 @@ class RosEmbodiment(EmbodimentBase):
             dict.fromkeys(self._all_topics(), 0), self.obs_timeout_s, "obs_timeout_s"
         )
         self._validate_camera_resolutions()
+        self._validate_shm_cameras()
         self._initialized = True
 
     @property
@@ -600,6 +923,9 @@ class RosEmbodiment(EmbodimentBase):
         topics = [self.joint_states_topic]
         if self.eef_pose_topic is not None:
             topics.append(self.eef_pose_topic)
+        if self.action_mode == "eef_abs":
+            assert self.ik_seed_topic is not None
+            topics.append(self.ik_seed_topic)
         topics.extend(camera.topic for camera in self.cameras.values())
         return tuple(dict.fromkeys(topics))
 
@@ -637,6 +963,52 @@ class RosEmbodiment(EmbodimentBase):
                 )
             self._validated_cameras.add(camera_name)
 
+    def _validate_shm_cameras(self) -> None:
+        """Wait for one frame per shm camera and check its declared resolution."""
+        deadline = self._clock() + self.obs_timeout_s
+        for camera_name in self.shm_cameras:
+            frame = self._next_shm_frame(camera_name, deadline)
+            self._note_shm_frame(camera_name, frame, self._clock())
+
+    def _next_shm_frame(self, camera_name: str, deadline: float) -> CameraFrame:
+        """Return the next complete frame, polling until ``deadline`` passes."""
+        config = self.shm_cameras[camera_name]
+        reader = self._shm_readers[camera_name]
+        while True:
+            try:
+                frame = reader.read_latest()
+            except RuntimeError as exc:
+                raise TimeoutError(str(exc)) from exc
+            if frame is not None:
+                height, width = frame.image.shape[:2]
+                if (width, height) != (config.width, config.height):
+                    raise ValueError(
+                        f"shm camera {camera_name!r} declared resolution "
+                        f"{config.width}x{config.height} but frame is {width}x{height}; "
+                        "check the camera_driver profile"
+                    )
+                return frame
+            if self._clock() >= deadline:
+                raise TimeoutError(
+                    f"no complete frame from shm camera {camera_name!r} at {reader.path!r}; "
+                    "is the r1 camera_driver publishing?"
+                )
+            self._sleep(0.01)
+
+    def _note_shm_frame(self, camera_name: str, frame: CameraFrame, now: float) -> float:
+        """Track frame freshness; return ``now`` as the observation timestamp."""
+        previous = self._shm_last_capture.get(camera_name)
+        if previous is None or previous[0] != frame.capture_time_ns:
+            self._shm_last_capture[camera_name] = (frame.capture_time_ns, now)
+        else:
+            age = now - previous[1]
+            if age > self.staleness_s:
+                raise TimeoutError(
+                    f"shm camera {camera_name!r} frame is stale by {age:g}s, exceeding "
+                    f"staleness_s={self.staleness_s:g}"
+                )
+        return now
+
     def _assemble_observation(self) -> Observation:
         now = self._clock()
         joint_sample = self._required_sample(self.joint_states_topic)
@@ -645,16 +1017,30 @@ class RosEmbodiment(EmbodimentBase):
         if self.gripper_joint is not None:
             requested_joints = (*requested_joints, self.gripper_joint)
         joint_position = parse_joint_state(joint_sample.msg, requested_joints)
-        state: dict[str, np.ndarray[Any, np.dtype[np.float64]]] = {"joint_pos": joint_position}
+        state: dict[str, np.ndarray[Any, np.dtype[np.float64]]] = {}
         state_stamps = [joint_sample.stamp]
+        normalized_gripper: float | None = None
         if self.gripper_topic is not None:
             assert self.gripper_low is not None and self.gripper_high is not None
-            normalized = (joint_position[-1] - self.gripper_low) / (
+            normalized_gripper = (joint_position[-1] - self.gripper_low) / (
                 self.gripper_high - self.gripper_low
             )
             if self.gripper_closed_at == "high":
-                normalized = 1.0 - normalized
-            state["gripper"] = np.asarray([normalized], dtype=np.float64)
+                normalized_gripper = 1.0 - normalized_gripper
+            state["gripper"] = np.asarray([normalized_gripper], dtype=np.float64)
+        if self.action_mode == "eef_abs":
+            # The eef field mirrors the action layout, exactly as the Isaac R1
+            # runner exposes it, so move_to can use the same reference frame.
+            pose = self._query_eef_pose()
+            # pose[3:] is [qw, qx, qy, qz]; the helper takes (x, y, z, w).
+            quat_xyzw = (float(pose[4]), float(pose[5]), float(pose[6]), float(pose[3]))
+            yaw, pitch = _quat_yaw_pitch_xyzw(quat_xyzw)
+            eef = np.asarray([*pose[:3], yaw, pitch], dtype=np.float64)
+            if normalized_gripper is not None:
+                eef = np.concatenate((eef, np.asarray([normalized_gripper])))
+            state["eef"] = eef
+        else:
+            state["joint_pos"] = joint_position
         if self.eef_pose_topic is not None:
             eef_sample = self._required_sample(self.eef_pose_topic)
             self._check_staleness(self.eef_pose_topic, eef_sample, now)
@@ -668,6 +1054,11 @@ class RosEmbodiment(EmbodimentBase):
             self._check_staleness(camera.topic, sample, now)
             images[camera_name] = parse_compressed_image(sample.msg)
             image_times[camera_name] = sample.stamp
+        shm_deadline = now + min(self.obs_timeout_s, 0.25)
+        for camera_name in self.shm_cameras:
+            frame = self._next_shm_frame(camera_name, shm_deadline)
+            images[camera_name] = frame.image
+            image_times[camera_name] = self._note_shm_frame(camera_name, frame, self._clock())
         return Observation(
             images=images,
             state=state,

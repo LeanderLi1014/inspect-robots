@@ -239,3 +239,63 @@
   要走子模块导入。只影响 GUI/录像相机，不影响策略传感器。runner 侧：`TaskSpec.view` /
   `view_zoom`，CLI `--view-zoom`（1.0 = 交回 Isaac）。
 
+
+## R1 真机路径：ROS `eef_abs` + MoveIt IK（2026-12-11）
+
+- `RosEmbodiment` 新增 `action_mode="eef_abs"`，action/状态布局与 Isaac 相同：
+  `[x, y, z, yaw, pitch, gripper]`、状态字段 `eef`，所以 `move_to` 在两端一致。
+- 执行：`/compute_ik`（group `right_arm`、tip `r_gripper_base_link`、frame
+  `robot_base_link`、seed `/joint_states_combined`）→ JTC 关节轨迹；
+  观测用 `/compute_fk` 回读 `[x, y, z, yaw, pitch, gripper]`。
+- `scripts/r1/r1_pick_place.py --action-mode eef_abs` 启用；`r1_bringup.sh`
+  用 `INSPECT_ACTION_MODE` 透传。mock 实测位置/角度回读误差 0、夹爪实测跟踪。
+- 修掉三处夹爪链路断点：rosbridge 发布类型（Float64）、bridge 订阅手指的
+  BEST_EFFORT QoS、eval 结果打印 API。
+- 待办：深度 / `pick_place` 任务兼容、真机工作空间标定。详见 handoff §80。
+
+## R1 相机：共享内存 AITUIMG2（2026-12-11）
+
+- R1 `camera_driver` 不发 `sensor_msgs/Image`：像素在
+  `/dev/shm/aitu_camera_<camera_id>`，元数据在 `/camera_frames`。
+  `RosEmbodiment(shm_cameras="name:id:WxH,...")` 直接 mmap 读，不走 rosbridge。
+- `_shm_image.py` 实现 seqlock 读取（写者中途返回 None）、inode 变化重开、
+  头部/分辨率/相机 id 校验；观测里 `images[name]=(H,W,3) uint8`，
+  帧不更新超过 `staleness_s` 抛 `TimeoutError`。
+- eef 模式下有相机即声明 `RGB`；joint_pos 行为未改（仍不声明）。
+- runner：`--shm-cameras`；bringup：`INSPECT_SHM_CAMERAS`。mock 帧是合成图，
+  只验证链路。R1 全栈无深度。详见 handoff §81。
+
+## R1 真机命令通道：FollowJointTrajectory（2026-12-11）
+
+- rosbridge 不能调 action：`arm_action_bridge.py` 订阅 `/inspect/arm_trajectory`
+  并转发为 `/right_arm_controller/follow_joint_trajectory` goal（最新抢占）。
+- runner `--arm-command {auto,topic,action}`：real→action、sim→topic；bringup
+  用 `INSPECT_ARM_COMMAND` 透传，并在 action 模式下自动启动桥接。
+- **桥接和手动 ROS 节点必须与栈同 RMW**（bringup 设 `rmw_cyclonedds_cpp`）；
+  不同实现时 topic 偶尔能通、action goal 永远不被接受（RTPS history 报错）。
+- mock 验证：action 通道 eef 第 1 步到位，误差 0.000。详见 handoff §82。
+
+## R1 Isaac-ROS：LLM 夹取端到端成功（2026-12-11）
+
+- **目标达成**：Isaac Sim 物理后端 + 真实 ROS 2 服务（move_group `/compute_ik`/`/compute_fk`、
+  rosbridge 9090、JTC 话题、shm 相机、`/inspect/gripper`）上，LLM（deepseek-flash）以
+  `eef_abs` 动作自主完成 20 mm 方块夹取并放到纸板：**`block_on_card: 1.000`，17 次调用、
+  538/900 步**，终态 oracle `success/on_card/grasped=true`、爪张开、方块 (0.580,−0.050,0.88)。
+- **MoveIt 模型对齐**：inspect-robots 侧新增 `scripts/r1/gen_isaac_urdf.py`（从 USD physics.usda
+  生成精确运动学 URDF，FK 与遥测 0.00 mm）+ `scripts/r1/isaac_move_group.launch.py`；
+  `r1_isaac_ros.sh` Step 3 改用生成 URDF；左指两个关节强制 prismatic（否则 MoveIt SIGABRT）；
+  rosbridge `default_call_service_timeout:=30`。
+- **可达走廊**：垂直工具在纸板中心 j9 极限不可达；命令保持在 x 0.54–0.61、y −0.18–−0.04，
+  放置用 (0.600,−0.045)。**执行期 IK 拒绝会终止 trial**（EmbodimentFault），notes 明令禁止
+  走廊外探测。
+- **LLM 手册**（`R1_ROS_EVAL_NOTES`）：close 在下降停稳后；lift/carry 全程 gripper 指令=1
+  （读回 ~0.48 不代表夹住，空夹满闭=1.0）；判据是方块随爪升起；稳态短 6–14 mm，
+  先分步旋转再平移；信 state[eef] 不信腕图像素偏移。
+- **运维要点**：无 reset 服务——每轮 LLM trial 前重启整套栈；kill 按 setsid 进程组
+  （组号=脚本 PID，move_group 可能成孤儿需补杀）；`.env` 用 `bash -c 'set -a; . ./.env; …'`
+  加载；DeepSeek 上传偶发 write timeout（网络侧）与 `NO_PROXY` 含 `[::1]` 会让 httpx 报错。
+- **相机录像（默认开）**：`scripts/r1/shm_camera_recorder.py` 把两路 shm 相机按 10 fps
+  管道给 ffmpeg，输出 `logs/r1_isaac_ros/video/<ts>/{right_rgb,breast_rgb}.mp4`；
+  `--no-record` 关闭，`--record-fps/--record-dir` 调整。已录到成功回合（3239 帧/323.9 s，
+  wire `20261211_103944_adcf36ef`，1.000、20 calls、513 steps）。
+- 状态：栈已停、GPU 释放；重跑 `./scripts/r1/r1_isaac_ros.sh`（默认开录像）。详见 handoff §83。

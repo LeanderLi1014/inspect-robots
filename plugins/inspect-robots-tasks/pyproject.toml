@@ -16,7 +16,8 @@ dependencies = ["inspect-robots>=1.0.1"]
 dev = ["pytest>=8.0", "pytest-cov>=5.0", "mypy>=1.11", "ruff>=0.6"]
 
 [project.entry-points."inspect_robots.tasks"]
-pour = "inspect_robots_tasks.pour:pour_task"
+pick_place = "inspect_robots_tasks.pick_place:pick_place_task"
+pick_place_joint = "inspect_robots_tasks.pick_place:pick_place_joint_task"
 
 [project.urls]
 Homepage = "https://github.com/robocurve/inspect-robots/tree/main/plugins/inspect-robots-tasks"
